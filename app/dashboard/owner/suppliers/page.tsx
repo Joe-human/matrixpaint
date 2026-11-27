@@ -1,1 +1,1 @@
-export { default } from '@/app/dashboard/admin/suppliers/page'
+export { default } from '@/app/pos/admin/suppliers/page'

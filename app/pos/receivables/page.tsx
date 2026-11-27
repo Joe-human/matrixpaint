@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useMemo } from 'react'
 import { supabase } from '@/lib/supabase'
 import {
   FileText,
@@ -17,6 +17,7 @@ import {
   X,
   AlertCircle,
   Calendar,
+  Wallet,
 } from 'lucide-react'
 
 interface ReceivableRecord {
@@ -25,10 +26,20 @@ interface ReceivableRecord {
   subtotal_amount?: number | null
   discount_amount?: number | null
   total_amount: number
+  remaining_debt?: number | null
   customer_name: string | null
   customer_phone: string | null
   created_at: string
   users: { name: string } | null
+}
+
+interface GroupedDebtor {
+  key: string
+  customerName: string
+  customerPhone: string | null
+  totalRemaining: number
+  totalOriginal: number
+  records: (ReceivableRecord & { sisa: number })[]
 }
 
 export default function ReceivablesPage() {
@@ -37,9 +48,13 @@ export default function ReceivablesPage() {
   const [refreshing, setRefreshing] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [outletName, setOutletName] = useState('')
-  const [settlingTx, setSettlingTx] = useState<ReceivableRecord | null>(null)
+
+  // Modal Cicil / Pelunasan per Orang
+  const [selectedDebtor, setSelectedDebtor] = useState<GroupedDebtor | null>(null)
+  const [payAmountInput, setPayAmountInput] = useState('')
   const [settleMethod, setSettleMethod] = useState<'cash' | 'qris' | 'transfer'>('cash')
   const [submitting, setSubmitting] = useState(false)
+
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
     null
   )
@@ -48,7 +63,7 @@ export default function ReceivablesPage() {
     setFeedback({ type, message })
     setTimeout(() => {
       setFeedback((prev) => (prev?.message === message ? null : prev))
-    }, 4500)
+    }, 5000)
   }
 
   const fetchReceivables = useCallback(async (isManual = false) => {
@@ -73,10 +88,10 @@ export default function ReceivablesPage() {
         let query = supabase
           .from('transactions')
           .select(
-            'id, invoice_no, subtotal_amount, discount_amount, total_amount, customer_name, customer_phone, created_at, users(name)'
+            'id, invoice_no, subtotal_amount, discount_amount, total_amount, remaining_debt, customer_name, customer_phone, created_at, users(name)'
           )
           .eq('payment_status', 'unpaid')
-          .order('created_at', { ascending: false })
+          .order('created_at', { ascending: true })
 
         if (userData.outlet_id) {
           query = query.eq('outlet_id', userData.outlet_id)
@@ -98,53 +113,139 @@ export default function ReceivablesPage() {
     fetchReceivables()
   }, [fetchReceivables])
 
-  const handleSettle = async () => {
-    if (!settlingTx) return
-    const target = settlingTx
+  // Kelompokkan catatan bon berdasarkan nama orang yang sama
+  const groupedDebtors = useMemo<GroupedDebtor[]>(() => {
+    const map = new Map<string, GroupedDebtor>()
+
+    receivables.forEach((item) => {
+      const cleanName = (item.customer_name || 'Pelanggan Umum').trim()
+      const key = cleanName.toLowerCase()
+      const sisa =
+        item.remaining_debt !== null && item.remaining_debt !== undefined
+          ? Number(item.remaining_debt)
+          : Number(item.total_amount || 0)
+
+      if (sisa <= 0) return
+
+      const existing = map.get(key)
+      if (existing) {
+        existing.totalRemaining += sisa
+        existing.totalOriginal += Number(item.total_amount || 0)
+        if (!existing.customerPhone && item.customer_phone) {
+          existing.customerPhone = item.customer_phone
+        }
+        existing.records.push({ ...item, sisa })
+      } else {
+        map.set(key, {
+          key,
+          customerName: cleanName,
+          customerPhone: item.customer_phone || null,
+          totalRemaining: sisa,
+          totalOriginal: Number(item.total_amount || 0),
+          records: [{ ...item, sisa }],
+        })
+      }
+    })
+
+    return Array.from(map.values()).sort((a, b) => b.totalRemaining - a.totalRemaining)
+  }, [receivables])
+
+  const openPaymentModal = (debtor: GroupedDebtor, defaultFull = false) => {
+    setSelectedDebtor(debtor)
+    setSettleMethod('cash')
+    setPayAmountInput(defaultFull ? String(debtor.totalRemaining) : '')
+  }
+
+  // Eksekusi pembayaran cicilan atau pelunasan (potong nota tertua dulu)
+  const handleProcessDebtPayment = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!selectedDebtor) return
+
+    const payNominal = Math.round(Number(payAmountInput) || 0)
+    if (payNominal <= 0) {
+      showFeedback('error', 'Masukkan nominal pembayaran cicilan atau pelunasan yang valid.')
+      return
+    }
+    if (payNominal > selectedDebtor.totalRemaining) {
+      showFeedback(
+        'error',
+        `Nominal bayar melebihi total sisa hutang Rp ${selectedDebtor.totalRemaining.toLocaleString('id-ID')}.`
+      )
+      return
+    }
 
     try {
       setSubmitting(true)
-      const { data, error } = await supabase
-        .from('transactions')
-        .update({
-          payment_status: 'paid',
-          payment_method: settleMethod,
-        })
-        .eq('id', target.id)
-        .select()
+      let moneyLeft = payNominal
 
-      if (error) throw error
+      // Urutkan dari tanggal bon terlama ke terbaru
+      const orderedRecords = [...selectedDebtor.records].sort(
+        (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+      )
 
-      if (!data || data.length === 0) {
-        throw new Error(
-          'Gagal memperbarui status. Pastikan izin RLS pada tabel transactions memperbolehkan UPDATE.'
+      for (const rec of orderedRecords) {
+        if (moneyLeft <= 0) break
+
+        const currentSisa = rec.sisa
+        const applied = Math.min(moneyLeft, currentSisa)
+        const newSisa = Math.max(0, currentSisa - applied)
+        const isNowPaid = newSisa === 0
+
+        const { data, error } = await supabase
+          .from('transactions')
+          .update({
+            remaining_debt: newSisa,
+            payment_status: isNowPaid ? 'paid' : 'unpaid',
+            payment_method: isNowPaid ? settleMethod : 'piutang',
+          })
+          .eq('id', rec.id)
+          .select()
+
+        if (error) throw error
+        if (!data || data.length === 0) {
+          throw new Error(
+            'Gagal memperbarui data hutang. Pastikan policy UPDATE pada tabel transactions sudah aktif.'
+          )
+        }
+
+        moneyLeft -= applied
+      }
+
+      const sisaSetelahBayar = selectedDebtor.totalRemaining - payNominal
+      setSelectedDebtor(null)
+      setPayAmountInput('')
+
+      if (sisaSetelahBayar === 0) {
+        showFeedback(
+          'success',
+          `Seluruh hutang atas nama ${selectedDebtor.customerName} telah LUNAS via ${settleMethod.toUpperCase()}!`
+        )
+      } else {
+        showFeedback(
+          'success',
+          `Pembayaran Rp ${payNominal.toLocaleString('id-ID')} dari ${selectedDebtor.customerName} dicatat! Sisa hutang: Rp ${sisaSetelahBayar.toLocaleString('id-ID')}.`
         )
       }
 
-      setSettlingTx(null)
-      showFeedback(
-        'success',
-        `Tagihan ${target.invoice_no} (${target.customer_name || 'Pelanggan'}) telah lunas via ${settleMethod.toUpperCase()}!`
-      )
       await fetchReceivables(true)
     } catch (err: any) {
-      showFeedback('error', `Gagal memproses pelunasan: ${err.message || 'Terjadi kesalahan'}`)
+      showFeedback('error', `Gagal memproses pembayaran: ${err.message || 'Terjadi kesalahan'}`)
     } finally {
       setSubmitting(false)
     }
   }
 
-  const filteredReceivables = receivables.filter((r) => {
+  const filteredDebtors = groupedDebtors.filter((d) => {
     const q = searchQuery.toLowerCase()
     return (
       !q ||
-      (r.customer_name || '').toLowerCase().includes(q) ||
-      (r.invoice_no || '').toLowerCase().includes(q) ||
-      (r.customer_phone || '').toLowerCase().includes(q)
+      d.customerName.toLowerCase().includes(q) ||
+      (d.customerPhone || '').toLowerCase().includes(q) ||
+      d.records.some((r) => (r.invoice_no || '').toLowerCase().includes(q))
     )
   })
 
-  const totalPiutang = filteredReceivables.reduce((sum, r) => sum + Number(r.total_amount), 0)
+  const totalPiutang = filteredDebtors.reduce((sum, d) => sum + d.totalRemaining, 0)
 
   return (
     <div className="p-3 min-[375px]:p-4 sm:p-6 lg:p-8 pb-24 md:pb-8 max-w-6xl mx-auto space-y-5 sm:space-y-6">
@@ -166,7 +267,7 @@ export default function ReceivablesPage() {
 
         <div className="w-full md:w-auto flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3">
           <div className="bg-amber-50 border border-amber-200/90 px-4 py-2.5 rounded-xl flex sm:block items-center justify-between">
-            <p className="text-[10px] font-bold text-amber-700 uppercase">Total Tagihan Bon</p>
+            <p className="text-[10px] font-bold text-amber-700 uppercase">Total Sisa Piutang</p>
             <p className="text-base sm:text-lg font-extrabold text-amber-800">
               Rp {totalPiutang.toLocaleString('id-ID')}
             </p>
@@ -230,171 +331,137 @@ export default function ReceivablesPage() {
         )}
       </div>
 
-      {/* DAFTAR PIUTANG */}
-      <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
-        {loading ? (
-          <div className="p-5 space-y-3 animate-pulse">
-            {[1, 2, 3].map((n) => (
-              <div key={n} className="h-20 bg-slate-100 rounded-xl" />
-            ))}
-          </div>
-        ) : filteredReceivables.length === 0 ? (
-          <div className="py-16 px-4 text-center space-y-1.5">
-            <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />
-            <p className="text-xs sm:text-sm font-semibold text-slate-700">
-              Tidak ada tagihan bon / piutang tertunda
-            </p>
-            <p className="text-[11px] text-slate-400">
-              Semua transaksi pelanggan di cabang ini telah berstatus lunas.
-            </p>
-          </div>
-        ) : (
-          <>
-            {/* TAMPILAN MOBILE (< 768px): CARD LIST */}
-            <div className="md:hidden divide-y divide-slate-100">
-              {filteredReceivables.map((item) => {
-                const discount = Number(item.discount_amount || 0)
-                return (
-                  <div key={item.id} className="p-3.5 min-[375px]:p-4 space-y-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
-                          <User className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                          <span className="truncate">{item.customer_name || 'Pelanggan Umum'}</span>
-                        </div>
-                        {item.customer_phone && (
-                          <div className="text-[11px] text-slate-500 flex items-center gap-1 mt-0.5">
-                            <Phone className="w-3 h-3 shrink-0" />
-                            <span>{item.customer_phone}</span>
-                          </div>
-                        )}
+      {/* DAFTAR PIUTANG TERKELOMPOK PER ORANG */}
+      {loading ? (
+        <div className="space-y-3 animate-pulse">
+          {[1, 2, 3].map((n) => (
+            <div key={n} className="h-32 bg-white border border-slate-200 rounded-2xl" />
+          ))}
+        </div>
+      ) : filteredDebtors.length === 0 ? (
+        <div className="bg-white border border-slate-200/90 rounded-2xl py-16 px-4 text-center space-y-1.5 shadow-sm">
+          <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />
+          <p className="text-xs sm:text-sm font-semibold text-slate-700">
+            Tidak ada tagihan bon / piutang tertunda
+          </p>
+          <p className="text-[11px] text-slate-400">
+            Semua transaksi pelanggan di cabang ini telah berstatus lunas.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {filteredDebtors.map((debtor) => (
+            <div
+              key={debtor.key}
+              className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden"
+            >
+              {/* Header Profil Orang & Total Hutang */}
+              <div className="p-4 sm:px-6 bg-slate-50/70 border-b border-slate-200/80 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <div className="w-7 h-7 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                      <User className="w-4 h-4" />
+                    </div>
+                    <h2 className="font-bold text-sm sm:text-base text-slate-900">
+                      {debtor.customerName}
+                    </h2>
+                    <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded-full text-[10px] font-bold">
+                      {debtor.records.length} Catatan Bon
+                    </span>
+                  </div>
+                  {debtor.customerPhone && (
+                    <p className="text-[11px] text-slate-500 flex items-center gap-1 mt-1 ml-9">
+                      <Phone className="w-3 h-3 shrink-0" />
+                      <span>{debtor.customerPhone}</span>
+                    </p>
+                  )}
+                </div>
+
+                <div className="w-full sm:w-auto flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-4">
+                  <div className="flex sm:block items-center justify-between bg-white px-3.5 py-2 rounded-xl border border-amber-200">
+                    <span className="text-[10px] font-bold text-slate-400 uppercase block">
+                      Total Sisa Hutang
+                    </span>
+                    <span className="text-sm sm:text-base font-black text-amber-600">
+                      Rp {debtor.totalRemaining.toLocaleString('id-ID')}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => openPaymentModal(debtor, false)}
+                    className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-white rounded-xl text-xs font-bold transition shadow-xs inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+                  >
+                    <Wallet className="w-3.5 h-3.5" />
+                    <span>Bayar Cicilan / Lunas</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Rincian Tanggal Ngebon di Bawah Orang yang Sama */}
+              <div className="divide-y divide-slate-100">
+                {debtor.records.map((rec) => {
+                  const alreadyPaidPart = Number(rec.total_amount) - rec.sisa
+                  return (
+                    <div
+                      key={rec.id}
+                      className="px-4 sm:px-6 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs hover:bg-slate-50/60 transition"
+                    >
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <span className="font-mono font-bold text-slate-800 bg-slate-100 px-2 py-0.5 rounded text-[11px]">
+                          {rec.invoice_no}
+                        </span>
+                        <span className="text-slate-500 inline-flex items-center gap-1 text-[11px]">
+                          <Calendar className="w-3 h-3 shrink-0" />
+                          <span>
+                            {new Date(rec.created_at).toLocaleString('id-ID', {
+                              dateStyle: 'medium',
+                              timeStyle: 'short',
+                            })}
+                          </span>
+                        </span>
                       </div>
 
-                      <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700 shrink-0">
-                        {item.invoice_no}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
-                      <span className="inline-flex items-center gap-1">
-                        <Calendar className="w-3 h-3" />
-                        <span>
-                          {new Date(item.created_at).toLocaleString('id-ID', {
-                            dateStyle: 'short',
-                            timeStyle: 'short',
-                          })}
-                        </span>
-                      </span>
-                      <div className="text-right">
-                        {discount > 0 && (
-                          <span className="block text-[10px] font-semibold text-emerald-600">
-                            Diskon -Rp {discount.toLocaleString('id-ID')}
+                      <div className="flex items-center justify-between sm:justify-end gap-4">
+                        {alreadyPaidPart > 0 && (
+                          <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                            Sudah dicicil Rp {alreadyPaidPart.toLocaleString('id-ID')}
                           </span>
                         )}
-                        <span className="text-sm font-extrabold text-amber-600">
-                          Rp {Number(item.total_amount).toLocaleString('id-ID')}
-                        </span>
+                        <div className="text-right">
+                          <span className="text-[10px] text-slate-400 block">
+                            Tagihan Awal: Rp {Number(rec.total_amount).toLocaleString('id-ID')}
+                          </span>
+                          <span className="font-extrabold text-amber-700">
+                            Sisa: Rp {rec.sisa.toLocaleString('id-ID')}
+                          </span>
+                        </div>
                       </div>
                     </div>
-
-                    <button
-                      onClick={() => {
-                        setSettleMethod('cash')
-                        setSettlingTx(item)
-                      }}
-                      className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white rounded-xl text-xs font-bold transition shadow-xs inline-flex items-center justify-center gap-1.5"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>Proses Pelunasan Bon</span>
-                    </button>
-                  </div>
-                )
-              })}
+                  )
+                })}
+              </div>
             </div>
+          ))}
+        </div>
+      )}
 
-            {/* TAMPILAN DESKTOP / TABLET (>= 768px): TABEL */}
-            <div className="hidden md:block overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs sm:text-sm">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase">
-                    <th className="py-3.5 px-5">Pelanggan</th>
-                    <th className="py-3.5 px-5">No. Invoice</th>
-                    <th className="py-3.5 px-5">Tanggal Bon</th>
-                    <th className="py-3.5 px-5 text-right">Nominal Tagihan</th>
-                    <th className="py-3.5 px-5 text-center">Aksi Pelunasan</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-slate-700 text-xs">
-                  {filteredReceivables.map((item) => {
-                    const discount = Number(item.discount_amount || 0)
-                    return (
-                      <tr key={item.id} className="hover:bg-slate-50/80 transition">
-                        <td className="py-4 px-5">
-                          <div className="font-bold text-slate-900 flex items-center gap-1.5">
-                            <User className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                            <span>{item.customer_name || 'Pelanggan Umum'}</span>
-                          </div>
-                          {item.customer_phone && (
-                            <div className="text-[11px] text-slate-400 flex items-center gap-1 mt-0.5">
-                              <Phone className="w-3 h-3 shrink-0" />
-                              <span>{item.customer_phone}</span>
-                            </div>
-                          )}
-                        </td>
-                        <td className="py-4 px-5 font-mono font-bold text-slate-800 whitespace-nowrap">
-                          {item.invoice_no}
-                        </td>
-                        <td className="py-4 px-5 text-slate-500 whitespace-nowrap">
-                          {new Date(item.created_at).toLocaleString('id-ID', {
-                            dateStyle: 'medium',
-                            timeStyle: 'short',
-                          })}
-                        </td>
-                        <td className="py-4 px-5 text-right font-extrabold text-amber-600 text-sm whitespace-nowrap">
-                          <div>Rp {Number(item.total_amount).toLocaleString('id-ID')}</div>
-                          {discount > 0 && (
-                            <span className="block text-[10px] font-semibold text-emerald-600">
-                              Disc -Rp {discount.toLocaleString('id-ID')}
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-4 px-5 text-center whitespace-nowrap">
-                          <button
-                            onClick={() => {
-                              setSettleMethod('cash')
-                              setSettlingTx(item)
-                            }}
-                            className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-white rounded-xl text-xs font-bold transition shadow-xs inline-flex items-center gap-1.5"
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Lunasi Bon</span>
-                          </button>
-                        </td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-      </div>
-
-      {/* MODAL PELUNASAN PIUTANG */}
-      {settlingTx && (
+      {/* MODAL PEMBAYARAN CICILAN / PELUNASAN HUTANG */}
+      {selectedDebtor && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 min-[375px]:p-4 z-50">
           <div className="bg-white rounded-2xl p-4 min-[375px]:p-5 sm:p-6 max-w-sm w-full space-y-4 shadow-xl border border-slate-200">
             <div className="flex items-start justify-between gap-2">
               <div>
-                <h3 className="text-base font-bold text-slate-900">Pelunasan Tagihan Bon</h3>
+                <h3 className="text-base font-bold text-slate-900">Bayar Tagihan Bon</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Pelanggan:{' '}
-                  <strong className="text-slate-800">{settlingTx.customer_name || 'Umum'}</strong>
+                  <strong className="text-slate-800">{selectedDebtor.customerName}</strong> (
+                  {selectedDebtor.records.length} nota)
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setSettlingTx(null)}
+                onClick={() => setSelectedDebtor(null)}
                 disabled={submitting}
                 className="p-1 text-slate-400 hover:text-slate-700"
               >
@@ -402,61 +469,107 @@ export default function ReceivablesPage() {
               </button>
             </div>
 
-            <div className="bg-slate-50 border border-slate-200/80 p-3.5 rounded-xl flex justify-between items-center">
-              <span className="text-xs text-slate-500">Total Dibayar:</span>
-              <span className="text-base font-extrabold text-blue-600">
-                Rp {Number(settlingTx.total_amount).toLocaleString('id-ID')}
+            <div className="bg-amber-50 border border-amber-200/80 p-3.5 rounded-xl flex justify-between items-center">
+              <span className="text-xs font-semibold text-amber-900">Total Sisa Hutang:</span>
+              <span className="text-base font-extrabold text-amber-700">
+                Rp {selectedDebtor.totalRemaining.toLocaleString('id-ID')}
               </span>
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                Metode Pembayaran Pelunasan
-              </label>
-              <div className="grid grid-cols-3 gap-1.5">
-                {[
-                  { id: 'cash', label: 'Tunai', icon: Banknote },
-                  { id: 'qris', label: 'QRIS', icon: QrCode },
-                  { id: 'transfer', label: 'Transfer', icon: CreditCard },
-                ].map((m) => {
-                  const Icon = m.icon
-                  const active = settleMethod === m.id
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => setSettleMethod(m.id as 'cash' | 'qris' | 'transfer')}
-                      className={`py-2 px-2 rounded-xl border text-xs font-semibold flex flex-col items-center justify-center gap-1 transition ${
-                        active
-                          ? 'bg-blue-600 text-white border-blue-500 shadow-xs'
-                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                      }`}
-                    >
-                      <Icon className="w-3.5 h-3.5" />
-                      <span>{m.label}</span>
-                    </button>
-                  )
-                })}
+            <form onSubmit={handleProcessDebtPayment} className="space-y-3.5">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs font-semibold text-slate-600">
+                    Nominal Dibayar Sekarang (Rp) *
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setPayAmountInput(String(selectedDebtor.totalRemaining))}
+                    className="text-[11px] font-bold text-blue-600 hover:underline"
+                  >
+                    Bayar Lunas Semua
+                  </button>
+                </div>
+                <input
+                  type="number"
+                  min="1"
+                  max={selectedDebtor.totalRemaining}
+                  required
+                  placeholder="Contoh: 500000"
+                  value={payAmountInput}
+                  onChange={(e) => setPayAmountInput(e.target.value)}
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-900 focus:outline-none focus:bg-white focus:border-blue-500"
+                />
+                {Number(payAmountInput) > 0 &&
+                  Number(payAmountInput) < selectedDebtor.totalRemaining && (
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Sisa hutang setelah cicilan ini:{' '}
+                      <strong className="text-amber-700">
+                        Rp{' '}
+                        {(
+                          selectedDebtor.totalRemaining - Number(payAmountInput)
+                        ).toLocaleString('id-ID')}
+                      </strong>
+                    </p>
+                  )}
               </div>
-            </div>
 
-            <div className="flex gap-2 pt-1">
-              <button
-                onClick={handleSettle}
-                disabled={submitting}
-                className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
-              >
-                {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>{submitting ? 'Memproses...' : 'Konfirmasi Lunas'}</span>
-              </button>
-              <button
-                onClick={() => setSettlingTx(null)}
-                disabled={submitting}
-                className="px-4 py-2.5 bg-slate-100 text-slate-600 rounded-xl text-xs font-semibold hover:bg-slate-200 transition"
-              >
-                Batal
-              </button>
-            </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                  Metode Pembayaran Diterima
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[
+                    { id: 'cash', label: 'Tunai', icon: Banknote },
+                    { id: 'qris', label: 'QRIS', icon: QrCode },
+                    { id: 'transfer', label: 'Transfer', icon: CreditCard },
+                  ].map((m) => {
+                    const Icon = m.icon
+                    const active = settleMethod === m.id
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setSettleMethod(m.id as 'cash' | 'qris' | 'transfer')}
+                        className={`py-2 px-2 rounded-xl border text-xs font-semibold flex flex-col items-center justify-center gap-1 transition ${
+                          active
+                            ? 'bg-blue-600 text-white border-blue-500 shadow-xs'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        <span>{m.label}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>
+                    {submitting
+                      ? 'Memproses...'
+                      : Number(payAmountInput) === selectedDebtor.totalRemaining
+                      ? 'Konfirmasi Lunas'
+                      : 'Simpan Cicilan'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedDebtor(null)}
+                  disabled={submitting}
+                  className="px-4 py-2.5 bg-slate-100 text-slate-600 rounded-xl text-xs font-semibold hover:bg-slate-200 transition"
+                >
+                  Batal
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

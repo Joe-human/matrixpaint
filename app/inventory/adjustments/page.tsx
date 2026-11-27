@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { supabase } from '@/lib/supabase'
 import {
   ClipboardCheck,
@@ -13,6 +13,9 @@ import {
   MapPin,
   User,
   Calendar,
+  Search,
+  ChevronDown,
+  Check,
 } from 'lucide-react'
 
 interface InventoryItem {
@@ -46,7 +49,12 @@ export default function StockAdjustmentsPage() {
     outletName: string
   } | null>(null)
 
+  // State Pencarian & Pemilihan Produk (Searchable Combobox)
   const [selectedProduct, setSelectedProduct] = useState('')
+  const [productSearch, setProductSearch] = useState('')
+  const [isProductDropdownOpen, setIsProductDropdownOpen] = useState(false)
+  const dropdownRef = useRef<HTMLDivElement>(null)
+
   const [adjustmentType, setAdjustmentType] = useState<'damage' | 'loss' | 'found' | 'opname'>(
     'damage'
   )
@@ -65,6 +73,17 @@ export default function StockAdjustmentsPage() {
       setFeedback((prev) => (prev?.message === message ? null : prev))
     }, 5000)
   }
+
+  // Tutup dropdown produk saat klik di luar area combobox
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
+        setIsProductDropdownOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside)
+    return () => document.removeEventListener('mousedown', handleClickOutside)
+  }, [])
 
   const fetchProducts = useCallback(async (outletId: string) => {
     const { data } = await supabase
@@ -146,6 +165,26 @@ export default function StockAdjustmentsPage() {
   }, [initPage])
 
   const selectedProdObj = products.find((p) => p.id === selectedProduct)
+
+  // Filter daftar produk berdasarkan ketikan nama atau SKU
+  const filteredProducts = products.filter((p) => {
+    const q = productSearch.toLowerCase().trim()
+    if (!q) return true
+    return p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q)
+  })
+
+  const handleSelectProduct = (item: InventoryItem) => {
+    setSelectedProduct(item.id)
+    setProductSearch(`[${item.sku}] ${item.name}`)
+    setIsProductDropdownOpen(false)
+  }
+
+  const handleClearSelectedProduct = () => {
+    setSelectedProduct('')
+    setProductSearch('')
+    setIsProductDropdownOpen(true)
+  }
+
   const rawQty = Math.abs(Number(qtyChange) || 0)
 
   const isDeduction =
@@ -166,7 +205,7 @@ export default function StockAdjustmentsPage() {
     }
 
     if (!selectedProduct || !selectedProdObj) {
-      showFeedback('error', 'Pilih produk cat terlebih dahulu.')
+      showFeedback('error', 'Pilih produk cat dari daftar pencarian terlebih dahulu.')
       return
     }
 
@@ -219,6 +258,7 @@ export default function StockAdjustmentsPage() {
         } ${selectedProdObj.unit}) berhasil dicatat!`
       )
       setSelectedProduct('')
+      setProductSearch('')
       setQtyChange('')
       setReason('')
       await Promise.all([fetchProducts(staffInfo.outletId), fetchHistory(staffInfo.outletId)])
@@ -310,23 +350,89 @@ export default function StockAdjustmentsPage() {
           </h2>
 
           <form onSubmit={handleCreateAdjustment} className="space-y-3.5">
-            <div>
+            {/* SEARCHABLE COMBOBOX PILIH PRODUK */}
+            <div ref={dropdownRef} className="relative">
               <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Pilih Produk Cat *
+                Cari & Pilih Produk Cat *
               </label>
-              <select
-                required
-                value={selectedProduct}
-                onChange={(e) => setSelectedProduct(e.target.value)}
-                className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-xs text-slate-800 bg-slate-50 focus:outline-none focus:bg-white focus:border-blue-500 transition"
-              >
-                <option value="">-- Pilih Barang --</option>
-                {products.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    [{p.sku}] {p.name} (Sisa: {p.stock} {p.unit})
-                  </option>
-                ))}
-              </select>
+
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  placeholder="Ketik nama cat atau kode SKU..."
+                  value={productSearch}
+                  onFocus={() => setIsProductDropdownOpen(true)}
+                  onChange={(e) => {
+                    setProductSearch(e.target.value)
+                    setSelectedProduct('')
+                    setIsProductDropdownOpen(true)
+                  }}
+                  className={`w-full pl-9 pr-14 py-2.5 border rounded-xl text-xs text-slate-800 bg-slate-50 focus:outline-none focus:bg-white transition ${
+                    selectedProduct
+                      ? 'border-blue-500 ring-1 ring-blue-500/20 font-semibold'
+                      : 'border-slate-200 focus:border-blue-500'
+                  }`}
+                />
+
+                <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+                  {(productSearch || selectedProduct) && (
+                    <button
+                      type="button"
+                      onClick={handleClearSelectedProduct}
+                      className="p-1 text-slate-400 hover:text-slate-700 rounded-md"
+                      title="Hapus pilihan"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setIsProductDropdownOpen((prev) => !prev)}
+                    className="p-1 text-slate-400 hover:text-slate-700 rounded-md"
+                    aria-label="Buka daftar produk"
+                  >
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 transition-transform ${
+                        isProductDropdownOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              {/* LIST DROPDOWN HASIL PENCARIAN */}
+              {isProductDropdownOpen && (
+                <div className="absolute z-30 mt-1.5 w-full bg-white border border-slate-200 rounded-xl shadow-xl max-h-60 overflow-y-auto divide-y divide-slate-100">
+                  {filteredProducts.length === 0 ? (
+                    <div className="px-3.5 py-4 text-center text-xs text-slate-400">
+                      Produk &ldquo;{productSearch}&rdquo; tidak ditemukan
+                    </div>
+                  ) : (
+                    filteredProducts.map((p) => {
+                      const isSelected = p.id === selectedProduct
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => handleSelectProduct(p)}
+                          className={`w-full text-left px-3.5 py-2.5 text-xs transition flex items-center justify-between gap-2 hover:bg-blue-50/70 ${
+                            isSelected ? 'bg-blue-50 text-blue-700' : 'text-slate-800'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="font-semibold truncate">{p.name}</p>
+                            <p className="text-[10px] text-slate-400 font-mono">
+                              SKU: {p.sku} • Sisa: {p.stock} {p.unit}
+                            </p>
+                          </div>
+                          {isSelected && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                        </button>
+                      )
+                    })
+                  )}
+                </div>
+              )}
             </div>
 
             <div>
@@ -385,7 +491,8 @@ export default function StockAdjustmentsPage() {
               <input
                 type="number"
                 required
-                min="1"
+                min="0.01"
+                step="any"
                 placeholder="Contoh: 2"
                 value={qtyChange}
                 onChange={(e) => setQtyChange(e.target.value)}

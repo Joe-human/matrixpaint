@@ -5,8 +5,8 @@ import { supabase } from '@/lib/supabase'
 import {
   PackageCheck,
   Truck,
-  Building2,
   CheckCircle2,
+  XCircle,
   Clock,
   RefreshCw,
   Loader2,
@@ -14,23 +14,29 @@ import {
   AlertCircle,
   X,
   MapPin,
+  Send,
+  ArrowUpRight,
+  ArrowDownLeft,
 } from 'lucide-react'
 
-interface IncomingTransfer {
+interface WarehouseQueueItem {
   id: string
   parent_id: string
   reference_no: string
   qty: number
   status: string
   created_at: string
-  source_name: string
-  type: 'interbranch' | 'supplier'
+  counterparty_name: string
+  mode: 'incoming_transfer' | 'outgoing_request' | 'supplier_po'
   products: { id: string; name: string; sku: string; unit: string } | null
 }
 
-export default function GoodsReceiptPage() {
-  const [activeTab, setActiveTab] = useState<'interbranch' | 'supplier'>('interbranch')
-  const [incomingList, setIncomingList] = useState<IncomingTransfer[]>([])
+export default function GoodsReceiptAndDispatchPage() {
+  const [activeTab, setActiveTab] = useState<'incoming' | 'outgoing' | 'supplier'>('incoming')
+  const [itemsList, setItemsList] = useState<WarehouseQueueItem[]>([])
+  const [incomingReadyCount, setIncomingReadyCount] = useState(0)
+  const [outgoingPendingCount, setOutgoingPendingCount] = useState(0)
+
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [processingId, setProcessingId] = useState<string | null>(null)
@@ -40,8 +46,10 @@ export default function GoodsReceiptPage() {
     outletName: string
   } | null>(null)
 
-  // Modal konfirmasi & feedback banner
-  const [confirmItem, setConfirmItem] = useState<IncomingTransfer | null>(null)
+  const [confirmAction, setConfirmAction] = useState<{
+    item: WarehouseQueueItem
+    action: 'receive' | 'dispatch' | 'reject'
+  } | null>(null)
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
     null
   )
@@ -53,13 +61,33 @@ export default function GoodsReceiptPage() {
     }, 5000)
   }
 
-  const fetchIncomingItems = useCallback(
-    async (outletId: string, tab: 'interbranch' | 'supplier', isManual = false) => {
+  const refreshBadgeCounts = useCallback(async (outletId: string) => {
+    const [inRes, outRes] = await Promise.all([
+      supabase
+        .from('stock_transfers')
+        .select('id', { count: 'exact', head: true })
+        .eq('to_outlet_id', outletId)
+        .eq('status', 'approved'),
+      supabase
+        .from('stock_transfers')
+        .select('id', { count: 'exact', head: true })
+        .eq('from_outlet_id', outletId)
+        .eq('status', 'pending'),
+    ])
+
+    setIncomingReadyCount(inRes.count || 0)
+    setOutgoingPendingCount(outRes.count || 0)
+  }, [])
+
+  const fetchTabItems = useCallback(
+    async (outletId: string, tab: 'incoming' | 'outgoing' | 'supplier', isManual = false) => {
       if (isManual) setRefreshing(true)
       else setLoading(true)
 
       try {
-        if (tab === 'interbranch') {
+        await refreshBadgeCounts(outletId)
+
+        if (tab === 'incoming') {
           const { data, error } = await supabase
             .from('stock_transfers')
             .select(`
@@ -67,7 +95,7 @@ export default function GoodsReceiptPage() {
               qty,
               status,
               created_at,
-              from_outlet:outlets!stock_transfers_from_outlet_id_fkey(name),
+              from_outlet:outlets!from_outlet_id(name),
               products(id, name, sku, unit)
             `)
             .eq('to_outlet_id', outletId)
@@ -76,20 +104,48 @@ export default function GoodsReceiptPage() {
 
           if (error) throw error
 
-          if (data) {
-            const formatted: IncomingTransfer[] = data.map((item: any) => ({
+          setItemsList(
+            (data || []).map((item: any) => ({
               id: item.id,
               parent_id: item.id,
               reference_no: `TRF-${item.id.slice(0, 6).toUpperCase()}`,
               qty: Number(item.qty || 0),
               status: item.status,
               created_at: item.created_at,
-              source_name: item.from_outlet?.name || 'Pusat / Cabang',
-              type: 'interbranch',
+              counterparty_name: item.from_outlet?.name || 'Cabang Pengirim',
+              mode: 'incoming_transfer',
               products: item.products,
             }))
-            setIncomingList(formatted)
-          }
+          )
+        } else if (tab === 'outgoing') {
+          const { data, error } = await supabase
+            .from('stock_transfers')
+            .select(`
+              id,
+              qty,
+              status,
+              created_at,
+              to_outlet:outlets!to_outlet_id(name),
+              products(id, name, sku, unit)
+            `)
+            .eq('from_outlet_id', outletId)
+            .order('created_at', { ascending: false })
+
+          if (error) throw error
+
+          setItemsList(
+            (data || []).map((item: any) => ({
+              id: item.id,
+              parent_id: item.id,
+              reference_no: `REQ-${item.id.slice(0, 6).toUpperCase()}`,
+              qty: Number(item.qty || 0),
+              status: item.status,
+              created_at: item.created_at,
+              counterparty_name: item.to_outlet?.name || 'Cabang Pemohon',
+              mode: 'outgoing_request',
+              products: item.products,
+            }))
+          )
         } else {
           const { data, error } = await supabase
             .from('po_items')
@@ -112,29 +168,28 @@ export default function GoodsReceiptPage() {
 
           if (error) throw error
 
-          if (data) {
-            const formatted: IncomingTransfer[] = data.map((item: any) => ({
+          setItemsList(
+            (data || []).map((item: any) => ({
               id: item.id,
               parent_id: item.purchase_orders?.id || item.id,
               reference_no: item.purchase_orders?.po_number || 'PO-VENDOR',
               qty: Number(item.quantity || 0),
               status: item.purchase_orders?.status || 'ordered',
               created_at: item.purchase_orders?.created_at,
-              source_name: item.purchase_orders?.suppliers?.name || 'Vendor Luar',
-              type: 'supplier',
+              counterparty_name: item.purchase_orders?.suppliers?.name || 'Vendor Luar',
+              mode: 'supplier_po',
               products: item.products,
             }))
-            setIncomingList(formatted)
-          }
+          )
         }
       } catch (err) {
-        console.error('Error fetching incoming items:', err)
+        console.error('Error fetching warehouse queue:', err)
       } finally {
         setLoading(false)
         setRefreshing(false)
       }
     },
-    []
+    [refreshBadgeCounts]
   )
 
   useEffect(() => {
@@ -163,7 +218,7 @@ export default function GoodsReceiptPage() {
             outletName: (userData.outlets as any)?.name || 'Cabang Store',
           }
           setStaffInfo(outletData)
-          await fetchIncomingItems(outletData.outletId, 'interbranch')
+          await fetchTabItems(outletData.outletId, 'incoming')
         } else {
           setLoading(false)
         }
@@ -178,83 +233,145 @@ export default function GoodsReceiptPage() {
     return () => {
       isMounted = false
     }
-  }, [fetchIncomingItems])
+  }, [fetchTabItems])
 
-  const handleTabChange = (tab: 'interbranch' | 'supplier') => {
+  const handleTabChange = (tab: 'incoming' | 'outgoing' | 'supplier') => {
     setActiveTab(tab)
     if (staffInfo) {
-      fetchIncomingItems(staffInfo.outletId, tab)
+      fetchTabItems(staffInfo.outletId, tab)
     }
   }
 
-  const executeConfirmReceipt = async () => {
-    if (!confirmItem || !staffInfo || !confirmItem.products) return
-    const item = confirmItem
-    const product = confirmItem.products
+  const executeConfirmedAction = async () => {
+    if (!confirmAction || !staffInfo) return
+    const { item, action } = confirmAction
+    const product = item.products
+    if (!product) return
 
     try {
       setProcessingId(item.id)
 
-      // 1. Tambahkan stok barang ke outlet_stocks cabang tujuan
-      const { data: existingStock, error: fetchStockErr } = await supabase
-        .from('outlet_stocks')
-        .select('stock')
-        .eq('outlet_id', staffInfo.outletId)
-        .eq('product_id', product.id)
-        .maybeSingle()
-
-      if (fetchStockErr) throw fetchStockErr
-
-      if (existingStock) {
-        const newStock = Number(existingStock.stock || 0) + Number(item.qty)
-        const { error: updStockErr } = await supabase
+      // 1. GUDANG PENGIRIM KONFIRMASI & KIRIM BARANG
+      if (action === 'dispatch') {
+        const { data: senderStock, error: fetchErr } = await supabase
           .from('outlet_stocks')
-          .update({ stock: newStock })
+          .select('stock')
+          .eq('outlet_id', staffInfo.outletId)
+          .eq('product_id', product.id)
+          .maybeSingle()
+
+        if (fetchErr) throw fetchErr
+
+        const currentQty = Number(senderStock?.stock || 0)
+        if (currentQty < item.qty) {
+          showFeedback(
+            'error',
+            `Stok "${product.name}" tidak mencukupi (Tersedia: ${currentQty}, Diminta: ${item.qty}).`
+          )
+          setConfirmAction(null)
+          return
+        }
+
+        const { error: decErr } = await supabase
+          .from('outlet_stocks')
+          .update({ stock: currentQty - item.qty })
           .eq('outlet_id', staffInfo.outletId)
           .eq('product_id', product.id)
 
-        if (updStockErr) throw updStockErr
-      } else {
-        const { error: insStockErr } = await supabase.from('outlet_stocks').insert([
-          {
-            outlet_id: staffInfo.outletId,
-            product_id: product.id,
-            stock: item.qty,
-            min_stock: 3,
-          },
-        ])
+        if (decErr) throw decErr
 
-        if (insStockErr) throw insStockErr
-      }
-
-      // 2. Ubah status transaksi (Transfer -> completed | PO -> received)
-      if (item.type === 'interbranch') {
-        const { error: updateError } = await supabase
+        const { error: statusErr } = await supabase
           .from('stock_transfers')
-          .update({ status: 'completed' })
+          .update({ status: 'approved' })
           .eq('id', item.id)
 
-        if (updateError) throw updateError
-      } else {
-        const { error: updateError } = await supabase
-          .from('purchase_orders')
-          .update({ status: 'received' })
-          .eq('id', item.parent_id)
+        if (statusErr) throw statusErr
 
-        if (updateError) throw updateError
+        showFeedback(
+          'success',
+          `Barang "${product.name}" (${item.qty} ${
+            product.unit || 'unit'
+          }) dikonfirmasi & dikirim ke ${item.counterparty_name}!`
+        )
       }
 
-      showFeedback(
-        'success',
-        `Penerimaan "${product.name}" (+${item.qty} ${
-          product.unit || 'unit'
-        }) dikonfirmasi! Stok gudang diperbarui.`
-      )
-      setConfirmItem(null)
-      await fetchIncomingItems(staffInfo.outletId, activeTab)
+      // 2. GUDANG PENGIRIM MENOLAK PERMINTAAN CABANG
+      if (action === 'reject') {
+        const { error: rejErr } = await supabase
+          .from('stock_transfers')
+          .update({ status: 'rejected' })
+          .eq('id', item.id)
+
+        if (rejErr) throw rejErr
+
+        showFeedback(
+          'success',
+          `Permintaan "${product.name}" dari ${item.counterparty_name} telah ditolak.`
+        )
+      }
+
+      // 3. GUDANG PENERIMA KONFIRMASI TERIMA BARANG
+      if (action === 'receive') {
+        const { data: existingStock, error: fetchStockErr } = await supabase
+          .from('outlet_stocks')
+          .select('stock')
+          .eq('outlet_id', staffInfo.outletId)
+          .eq('product_id', product.id)
+          .maybeSingle()
+
+        if (fetchStockErr) throw fetchStockErr
+
+        if (existingStock) {
+          const newStock = Number(existingStock.stock || 0) + Number(item.qty)
+          const { error: updStockErr } = await supabase
+            .from('outlet_stocks')
+            .update({ stock: newStock })
+            .eq('outlet_id', staffInfo.outletId)
+            .eq('product_id', product.id)
+
+          if (updStockErr) throw updStockErr
+        } else {
+          const { error: insStockErr } = await supabase.from('outlet_stocks').insert([
+            {
+              outlet_id: staffInfo.outletId,
+              product_id: product.id,
+              stock: item.qty,
+              min_stock: 3,
+            },
+          ])
+
+          if (insStockErr) throw insStockErr
+        }
+
+        if (item.mode === 'incoming_transfer') {
+          const { error: updateError } = await supabase
+            .from('stock_transfers')
+            .update({ status: 'completed' })
+            .eq('id', item.id)
+
+          if (updateError) throw updateError
+        } else {
+          const { error: updateError } = await supabase
+            .from('purchase_orders')
+            .update({ status: 'received' })
+            .eq('id', item.parent_id)
+
+          if (updateError) throw updateError
+        }
+
+        showFeedback(
+          'success',
+          `Penerimaan "${product.name}" (+${item.qty} ${
+            product.unit || 'unit'
+          }) dikonfirmasi! Stok gudang diperbarui.`
+        )
+      }
+
+      setConfirmAction(null)
+      await fetchTabItems(staffInfo.outletId, activeTab)
     } catch (err: any) {
-      showFeedback('error', `Gagal mengonfirmasi penerimaan: ${err.message || 'Terjadi kesalahan'}`)
-      setConfirmItem(null)
+      showFeedback('error', `Gagal memproses transaksi: ${err.message || 'Terjadi kesalahan'}`)
+      setConfirmAction(null)
     } finally {
       setProcessingId(null)
     }
@@ -267,10 +384,10 @@ export default function GoodsReceiptPage() {
         <div className="min-w-0">
           <h1 className="text-lg min-[375px]:text-xl sm:text-2xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
             <PackageCheck className="w-5 h-5 sm:w-6 sm:h-6 text-blue-600 shrink-0" />
-            <span>Penerimaan Barang Masuk</span>
+            <span>Serah Terima &amp; Mutasi Gudang</span>
           </h1>
           <p className="text-[11px] sm:text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-1.5">
-            <span>Konfirmasi fisik barang masuk ke gudang:</span>
+            <span>Konfirmasi barang masuk &amp; pengiriman mutasi cabang di lokasi:</span>
             <span className="inline-flex items-center gap-1 font-semibold text-blue-600">
               <MapPin className="w-3.5 h-3.5 shrink-0" />
               <span>{staffInfo?.outletName || '...'}</span>
@@ -279,7 +396,7 @@ export default function GoodsReceiptPage() {
         </div>
 
         <button
-          onClick={() => staffInfo && fetchIncomingItems(staffInfo.outletId, activeTab, true)}
+          onClick={() => staffInfo && fetchTabItems(staffInfo.outletId, activeTab, true)}
           disabled={refreshing || loading}
           className="w-full sm:w-auto px-3.5 py-2 bg-slate-100 hover:bg-slate-200 active:scale-[0.98] text-slate-700 rounded-xl text-xs font-semibold transition inline-flex items-center justify-center gap-1.5 disabled:opacity-50 shrink-0"
         >
@@ -315,18 +432,48 @@ export default function GoodsReceiptPage() {
         </div>
       )}
 
-      {/* TABS MENU (TRANSFER CABANG VS PO SUPPLIER) */}
-      <div className="grid grid-cols-2 sm:inline-flex bg-white p-1 rounded-2xl border border-slate-200/90 shadow-xs gap-1 w-full sm:w-auto">
+      {/* TABS MENU (KIRIMAN MASUK | PERMINTAAN CABANG | PO SUPPLIER) */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 sm:inline-flex bg-white p-1.5 rounded-2xl border border-slate-200/90 shadow-xs gap-1.5 w-full sm:w-auto">
         <button
-          onClick={() => handleTabChange('interbranch')}
+          onClick={() => handleTabChange('incoming')}
           className={`px-3.5 py-2.5 rounded-xl text-xs font-semibold transition inline-flex items-center justify-center gap-1.5 ${
-            activeTab === 'interbranch'
+            activeTab === 'incoming'
               ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/20'
               : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
           }`}
         >
-          <Building2 className="w-4 h-4 shrink-0" />
-          <span className="truncate">Transfer Cabang</span>
+          <ArrowDownLeft className="w-4 h-4 shrink-0" />
+          <span className="truncate">Kiriman Masuk</span>
+          {incomingReadyCount > 0 && (
+            <span
+              className={`px-1.5 py-0.5 text-[10px] font-bold rounded-full ${
+                activeTab === 'incoming' ? 'bg-white text-blue-600' : 'bg-blue-100 text-blue-700'
+              }`}
+            >
+              {incomingReadyCount}
+            </span>
+          )}
+        </button>
+
+        <button
+          onClick={() => handleTabChange('outgoing')}
+          className={`px-3.5 py-2.5 rounded-xl text-xs font-semibold transition inline-flex items-center justify-center gap-1.5 ${
+            activeTab === 'outgoing'
+              ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/20'
+              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+          }`}
+        >
+          <ArrowUpRight className="w-4 h-4 shrink-0" />
+          <span className="truncate">Permintaan Cabang</span>
+          {outgoingPendingCount > 0 && (
+            <span
+              className={`px-1.5 py-0.5 text-[10px] font-bold rounded-full ${
+                activeTab === 'outgoing' ? 'bg-white text-blue-600' : 'bg-amber-100 text-amber-800'
+              }`}
+            >
+              {outgoingPendingCount}
+            </span>
+          )}
         </button>
 
         <button
@@ -346,12 +493,14 @@ export default function GoodsReceiptPage() {
       <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
         <div className="p-4 sm:px-6 border-b border-slate-100 flex items-center justify-between gap-2">
           <span className="font-bold text-xs sm:text-sm text-slate-800">
-            {activeTab === 'interbranch'
-              ? 'Antrean Kiriman Antar Cabang'
+            {activeTab === 'incoming'
+              ? 'Barang Mutasi Masuk dari Cabang Lain'
+              : activeTab === 'outgoing'
+              ? 'Permintaan Stok Masuk dari Gudang Cabang Lain'
               : 'Antrean Barang Masuk dari Supplier (PO)'}
           </span>
           <span className="text-[11px] font-semibold text-slate-400 shrink-0">
-            {incomingList.length} item
+            {itemsList.length} item
           </span>
         </div>
 
@@ -361,22 +510,25 @@ export default function GoodsReceiptPage() {
               <div key={n} className="h-20 bg-slate-100 rounded-xl" />
             ))}
           </div>
-        ) : incomingList.length === 0 ? (
+        ) : itemsList.length === 0 ? (
           <div className="text-center py-14 px-4 space-y-1.5">
             <Boxes className="w-8 h-8 text-slate-300 mx-auto" />
             <p className="text-xs sm:text-sm font-semibold text-slate-600">
-              Tidak ada antrean kiriman barang masuk
+              {activeTab === 'outgoing'
+                ? 'Belum ada permintaan barang dari cabang lain'
+                : 'Tidak ada antrean kiriman barang masuk'}
             </p>
             <p className="text-[11px] text-slate-400">
-              Kiriman yang sudah disetujui akan muncul di sini untuk dikonfirmasi.
+              {activeTab === 'outgoing'
+                ? 'Pengajuan transfer stok dari cabang lain ke gudang ini akan muncul di sini.'
+                : 'Kiriman barang yang sudah diberangkatkan akan muncul di sini untuk dikonfirmasi.'}
             </p>
           </div>
         ) : (
           <>
             {/* TAMPILAN MOBILE (< 768px): CARD LIST */}
             <div className="md:hidden divide-y divide-slate-100">
-              {incomingList.map((item) => {
-                const isDone = item.status === 'completed' || item.status === 'received'
+              {itemsList.map((item) => {
                 const isBusy = processingId === item.id
                 return (
                   <div key={item.id} className="p-3.5 min-[375px]:p-4 space-y-3">
@@ -397,7 +549,25 @@ export default function GoodsReceiptPage() {
                         </h3>
                       </div>
 
-                      {isDone ? (
+                      {item.mode === 'outgoing_request' ? (
+                        item.status === 'pending' ? (
+                          <span className="px-2 py-0.5 bg-amber-50 border border-amber-200 text-amber-700 text-[10px] font-bold rounded-full inline-flex items-center gap-1 shrink-0">
+                            <Clock className="w-3 h-3" /> Perlu Dikirim
+                          </span>
+                        ) : item.status === 'approved' ? (
+                          <span className="px-2 py-0.5 bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-bold rounded-full inline-flex items-center gap-1 shrink-0">
+                            <Truck className="w-3 h-3" /> Dikirim
+                          </span>
+                        ) : item.status === 'completed' ? (
+                          <span className="px-2 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold rounded-full inline-flex items-center gap-1 shrink-0">
+                            <CheckCircle2 className="w-3 h-3" /> Diterima Tujuan
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-bold rounded-full inline-flex items-center gap-1 shrink-0">
+                            <XCircle className="w-3 h-3" /> Ditolak
+                          </span>
+                        )
+                      ) : item.status === 'completed' || item.status === 'received' ? (
                         <span className="px-2 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold rounded-full inline-flex items-center gap-1 shrink-0">
                           <CheckCircle2 className="w-3 h-3" /> Diterima
                         </span>
@@ -411,34 +581,65 @@ export default function GoodsReceiptPage() {
                     <div className="grid grid-cols-2 gap-2 bg-slate-50 p-2.5 rounded-xl text-[11px]">
                       <div className="min-w-0">
                         <p className="text-[10px] text-slate-400">
-                          {activeTab === 'interbranch' ? 'Cabang Pengirim' : 'Vendor Supplier'}
+                          {item.mode === 'outgoing_request'
+                            ? 'Cabang Pemohon'
+                            : item.mode === 'incoming_transfer'
+                            ? 'Cabang Pengirim'
+                            : 'Vendor Supplier'}
                         </p>
                         <p className="font-semibold text-slate-800 truncate mt-0.5">
-                          {item.source_name}
+                          {item.counterparty_name}
                         </p>
                       </div>
                       <div className="text-right">
-                        <p className="text-[10px] text-slate-400">Jumlah Masuk</p>
-                        <p className="font-extrabold text-blue-600 text-xs mt-0.5">
-                          +{item.qty} {item.products?.unit || 'kaleng'}
+                        <p className="text-[10px] text-slate-400">Jumlah</p>
+                        <p
+                          className={`font-extrabold text-xs mt-0.5 ${
+                            item.mode === 'outgoing_request' ? 'text-amber-600' : 'text-blue-600'
+                          }`}
+                        >
+                          {item.mode === 'outgoing_request' ? '-' : '+'}
+                          {item.qty} {item.products?.unit || 'unit'}
                         </p>
                       </div>
                     </div>
 
-                    {!isDone && (
-                      <button
-                        onClick={() => setConfirmItem(item)}
-                        disabled={Boolean(processingId)}
-                        className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white rounded-xl text-xs font-bold shadow-sm shadow-emerald-600/20 transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
-                      >
-                        {isBusy ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                        )}
-                        <span>{isBusy ? 'Memproses...' : 'Konfirmasi Terima Barang'}</span>
-                      </button>
+                    {item.mode === 'outgoing_request' && item.status === 'pending' && (
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <button
+                          onClick={() => setConfirmAction({ item, action: 'dispatch' })}
+                          disabled={Boolean(processingId)}
+                          className="flex-1 py-2.5 bg-blue-600 hover:bg-blue-500 active:scale-[0.99] text-white rounded-xl text-xs font-bold shadow-sm shadow-blue-600/20 transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>Konfirmasi &amp; Kirim</span>
+                        </button>
+                        <button
+                          onClick={() => setConfirmAction({ item, action: 'reject' })}
+                          disabled={Boolean(processingId)}
+                          className="px-3.5 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-xl text-xs font-semibold transition disabled:opacity-50"
+                        >
+                          Tolak
+                        </button>
+                      </div>
                     )}
+
+                    {item.mode !== 'outgoing_request' &&
+                      item.status !== 'completed' &&
+                      item.status !== 'received' && (
+                        <button
+                          onClick={() => setConfirmAction({ item, action: 'receive' })}
+                          disabled={Boolean(processingId)}
+                          className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white rounded-xl text-xs font-bold shadow-sm shadow-emerald-600/20 transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                        >
+                          {isBusy ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                          )}
+                          <span>{isBusy ? 'Memproses...' : 'Konfirmasi Terima Barang'}</span>
+                        </button>
+                      )}
                   </div>
                 )
               })}
@@ -451,17 +652,22 @@ export default function GoodsReceiptPage() {
                   <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase">
                     <th className="py-3.5 px-5">Produk</th>
                     <th className="py-3.5 px-5">
-                      {activeTab === 'interbranch' ? 'Cabang Pengirim' : 'Vendor Supplier'}
+                      {activeTab === 'outgoing'
+                        ? 'Cabang Pemohon'
+                        : activeTab === 'incoming'
+                        ? 'Cabang Pengirim'
+                        : 'Vendor Supplier'}
                     </th>
                     <th className="py-3.5 px-5 text-center">Jumlah (Qty)</th>
-                    <th className="py-3.5 px-5 text-center">Status Kiriman</th>
-                    <th className="py-3.5 px-5 text-center">Aksi Konfirmasi</th>
+                    <th className="py-3.5 px-5 text-center">Status</th>
+                    <th className="py-3.5 px-5 text-center">Aksi Gudang</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-700 text-xs">
-                  {incomingList.map((item) => {
-                    const isDone = item.status === 'completed' || item.status === 'received'
+                  {itemsList.map((item) => {
                     const isBusy = processingId === item.id
+                    const isReceived = item.status === 'completed' || item.status === 'received'
+
                     return (
                       <tr key={item.id} className="hover:bg-slate-50/70 transition">
                         <td className="py-3.5 px-5 font-semibold text-slate-900">
@@ -471,13 +677,36 @@ export default function GoodsReceiptPage() {
                           </span>
                         </td>
                         <td className="py-3.5 px-5 text-slate-700 font-medium whitespace-nowrap">
-                          {item.source_name}
+                          {item.counterparty_name}
                         </td>
-                        <td className="py-3.5 px-5 text-center font-extrabold text-blue-600 whitespace-nowrap">
-                          +{item.qty} {item.products?.unit || 'kaleng'}
+                        <td
+                          className={`py-3.5 px-5 text-center font-extrabold whitespace-nowrap ${
+                            item.mode === 'outgoing_request' ? 'text-amber-600' : 'text-blue-600'
+                          }`}
+                        >
+                          {item.mode === 'outgoing_request' ? '-' : '+'}
+                          {item.qty} {item.products?.unit || 'unit'}
                         </td>
                         <td className="py-3.5 px-5 text-center whitespace-nowrap">
-                          {isDone ? (
+                          {item.mode === 'outgoing_request' ? (
+                            item.status === 'pending' ? (
+                              <span className="px-2.5 py-1 bg-amber-50 border border-amber-200 text-amber-700 text-[10px] font-bold rounded-full inline-flex items-center gap-1">
+                                <Clock className="w-3 h-3" /> Menunggu Pengiriman
+                              </span>
+                            ) : item.status === 'approved' ? (
+                              <span className="px-2.5 py-1 bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-bold rounded-full inline-flex items-center gap-1">
+                                <Truck className="w-3 h-3" /> Sedang Dikirim
+                              </span>
+                            ) : item.status === 'completed' ? (
+                              <span className="px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold rounded-full inline-flex items-center gap-1">
+                                <CheckCircle2 className="w-3 h-3" /> Diterima Cabang
+                              </span>
+                            ) : (
+                              <span className="px-2.5 py-1 bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-bold rounded-full inline-flex items-center gap-1">
+                                <XCircle className="w-3 h-3" /> Ditolak
+                              </span>
+                            )
+                          ) : isReceived ? (
                             <span className="px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold rounded-full inline-flex items-center gap-1">
                               <CheckCircle2 className="w-3 h-3" /> Selesai (Diterima)
                             </span>
@@ -488,13 +717,37 @@ export default function GoodsReceiptPage() {
                           )}
                         </td>
                         <td className="py-3.5 px-5 text-center whitespace-nowrap">
-                          {isDone ? (
+                          {item.mode === 'outgoing_request' ? (
+                            item.status === 'pending' ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  onClick={() => setConfirmAction({ item, action: 'dispatch' })}
+                                  disabled={Boolean(processingId)}
+                                  className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold shadow-sm shadow-blue-600/20 transition active:scale-95 disabled:opacity-50 inline-flex items-center gap-1.5"
+                                >
+                                  <Send className="w-3 h-3" />
+                                  <span>Konfirmasi &amp; Kirim</span>
+                                </button>
+                                <button
+                                  onClick={() => setConfirmAction({ item, action: 'reject' })}
+                                  disabled={Boolean(processingId)}
+                                  className="px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-xl text-xs font-semibold transition disabled:opacity-50"
+                                >
+                                  Tolak
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-xs text-slate-400 font-semibold">
+                                {item.status === 'approved' ? 'Dalam Perjalanan' : 'Selesai'}
+                              </span>
+                            )
+                          ) : isReceived ? (
                             <span className="text-xs text-emerald-600 font-semibold">
                               Terkonfirmasi
                             </span>
                           ) : (
                             <button
-                              onClick={() => setConfirmItem(item)}
+                              onClick={() => setConfirmAction({ item, action: 'receive' })}
                               disabled={Boolean(processingId)}
                               className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold shadow-sm shadow-emerald-600/20 transition active:scale-95 disabled:opacity-50 inline-flex items-center gap-1.5"
                             >
@@ -513,24 +766,78 @@ export default function GoodsReceiptPage() {
         )}
       </div>
 
-      {/* MODAL KONFIRMASI PENERIMAAN BARANG */}
-      {confirmItem && (
+      {/* MODAL KONFIRMASI AKSI GUDANG */}
+      {confirmAction && (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 min-[375px]:p-4 z-50">
           <div className="bg-white rounded-2xl p-4 min-[375px]:p-5 sm:p-6 max-w-sm w-full space-y-4 shadow-xl border border-slate-200">
             <div className="flex items-start gap-3">
-              <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
-                <PackageCheck className="w-5 h-5" />
+              <div
+                className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                  confirmAction.action === 'reject'
+                    ? 'bg-rose-50 text-rose-600'
+                    : confirmAction.action === 'dispatch'
+                    ? 'bg-blue-50 text-blue-600'
+                    : 'bg-emerald-50 text-emerald-600'
+                }`}
+              >
+                {confirmAction.action === 'reject' ? (
+                  <XCircle className="w-5 h-5" />
+                ) : confirmAction.action === 'dispatch' ? (
+                  <Send className="w-5 h-5" />
+                ) : (
+                  <PackageCheck className="w-5 h-5" />
+                )}
               </div>
               <div className="min-w-0">
-                <h3 className="text-sm font-bold text-slate-900">Konfirmasi Terima Barang?</h3>
+                <h3 className="text-sm font-bold text-slate-900">
+                  {confirmAction.action === 'dispatch'
+                    ? 'Konfirmasi & Kirim Barang?'
+                    : confirmAction.action === 'reject'
+                    ? 'Tolak Permintaan Transfer?'
+                    : 'Konfirmasi Terima Barang?'}
+                </h3>
                 <p className="text-xs text-slate-500 mt-1 break-words leading-relaxed">
-                  Pastikan fisik{' '}
-                  <span className="font-bold text-slate-800">{confirmItem.products?.name}</span>{' '}
-                  sebanyak{' '}
-                  <span className="font-bold text-blue-600">
-                    {confirmItem.qty} {confirmItem.products?.unit || 'unit'}
-                  </span>{' '}
-                  sudah diterima dengan baik. Stok gudang akan otomatis bertambah.
+                  {confirmAction.action === 'dispatch' ? (
+                    <>
+                      Stok{' '}
+                      <span className="font-bold text-slate-800">
+                        {confirmAction.item.products?.name}
+                      </span>{' '}
+                      sebanyak{' '}
+                      <span className="font-bold text-blue-600">
+                        {confirmAction.item.qty} {confirmAction.item.products?.unit || 'unit'}
+                      </span>{' '}
+                      akan dikurangi dari gudang ini dan diberangkatkan ke{' '}
+                      <span className="font-bold text-slate-800">
+                        {confirmAction.item.counterparty_name}
+                      </span>
+                      .
+                    </>
+                  ) : confirmAction.action === 'reject' ? (
+                    <>
+                      Permintaan{' '}
+                      <span className="font-bold text-slate-800">
+                        {confirmAction.item.products?.name}
+                      </span>{' '}
+                      dari{' '}
+                      <span className="font-bold text-slate-800">
+                        {confirmAction.item.counterparty_name}
+                      </span>{' '}
+                      akan ditolak dan stok tidak berubah.
+                    </>
+                  ) : (
+                    <>
+                      Pastikan fisik{' '}
+                      <span className="font-bold text-slate-800">
+                        {confirmAction.item.products?.name}
+                      </span>{' '}
+                      sebanyak{' '}
+                      <span className="font-bold text-blue-600">
+                        {confirmAction.item.qty} {confirmAction.item.products?.unit || 'unit'}
+                      </span>{' '}
+                      sudah diterima dengan baik. Stok gudang akan bertambah otomatis.
+                    </>
+                  )}
                 </p>
               </div>
             </div>
@@ -538,18 +845,32 @@ export default function GoodsReceiptPage() {
             <div className="flex gap-2 pt-1">
               <button
                 type="button"
-                onClick={executeConfirmReceipt}
+                onClick={executeConfirmedAction}
                 disabled={Boolean(processingId)}
-                className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white rounded-xl text-xs font-semibold transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                className={`flex-1 py-2.5 text-white rounded-xl text-xs font-semibold transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5 ${
+                  confirmAction.action === 'reject'
+                    ? 'bg-rose-600 hover:bg-rose-500'
+                    : confirmAction.action === 'dispatch'
+                    ? 'bg-blue-600 hover:bg-blue-500'
+                    : 'bg-emerald-600 hover:bg-emerald-500'
+                }`}
               >
-                {processingId === confirmItem.id && (
+                {processingId === confirmAction.item.id && (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 )}
-                <span>{processingId === confirmItem.id ? 'Menyimpan...' : 'Ya, Terima Barang'}</span>
+                <span>
+                  {processingId === confirmAction.item.id
+                    ? 'Memproses...'
+                    : confirmAction.action === 'dispatch'
+                    ? 'Ya, Kirim Barang'
+                    : confirmAction.action === 'reject'
+                    ? 'Ya, Tolak'
+                    : 'Ya, Terima Barang'}
+                </span>
               </button>
               <button
                 type="button"
-                onClick={() => setConfirmItem(null)}
+                onClick={() => setConfirmAction(null)}
                 disabled={Boolean(processingId)}
                 className="px-4 py-2.5 bg-slate-100 text-slate-600 rounded-xl text-xs font-semibold hover:bg-slate-200 transition"
               >

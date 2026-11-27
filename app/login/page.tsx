@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import Image from 'next/image'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
@@ -17,22 +17,23 @@ export default function LoginPage() {
   const [checkingSession, setCheckingSession] = useState(true)
   const [errorMsg, setErrorMsg] = useState('')
 
-  const redirectByRole = (role?: string) => {
-    const normalized = role?.toLowerCase()
-    if (normalized === 'owner') {
-      router.replace('/dashboard/owner')
-    } else if (normalized === 'admin') {
-      router.replace('/dashboard/admin')
-    } else if (normalized === 'cashier') {
-      router.replace('/pos')
-    } else if (normalized === 'inventory') {
-      router.replace('/inventory')
-    } else {
-      throw new Error('Role pengguna tidak valid atau tidak terdaftar.')
-    }
-  }
+  const redirectByRole = useCallback(
+    (role?: string) => {
+      const normalized = role?.toLowerCase().trim()
+      if (normalized === 'owner') {
+        router.replace('/dashboard/owner')
+      } else if (normalized === 'cashier' || normalized === 'admin') {
+        // Role admin digabung ke workspace kasir (/pos)
+        router.replace('/pos')
+      } else if (normalized === 'inventory') {
+        router.replace('/inventory')
+      } else {
+        throw new Error('Role pengguna tidak valid atau tidak terdaftar.')
+      }
+    },
+    [router]
+  )
 
-  // Cek jika sesi sudah aktif agar otomatis diarahkan sesuai role
   useEffect(() => {
     let isMounted = true
 
@@ -55,7 +56,7 @@ export default function LoginPage() {
           }
         }
       } catch {
-        // Biarkan tetap di halaman login jika sesi tidak valid
+        // Tetap di halaman login jika sesi tidak valid
       } finally {
         if (isMounted) setCheckingSession(false)
       }
@@ -66,7 +67,7 @@ export default function LoginPage() {
     return () => {
       isMounted = false
     }
-  }, [router])
+  }, [redirectByRole])
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -74,7 +75,6 @@ export default function LoginPage() {
     setErrorMsg('')
 
     try {
-      // 1. Validasi autentikasi via Supabase Auth
       const { data: authData, error: authError } = await supabase.auth.signInWithPassword({
         email: email.trim(),
         password,
@@ -83,7 +83,6 @@ export default function LoginPage() {
       if (authError) throw authError
 
       if (authData.user) {
-        // 2. Ambil role dari tabel public.users
         const { data: userData, error: userError } = await supabase
           .from('users')
           .select('role')
@@ -94,7 +93,6 @@ export default function LoginPage() {
           throw new Error('Profil pengguna tidak ditemukan di database.')
         }
 
-        // 3. Redirect berdasarkan role spesifik
         redirectByRole(userData.role)
       }
     } catch (err: any) {
@@ -114,12 +112,9 @@ export default function LoginPage() {
 
   return (
     <div className="min-h-dvh bg-slate-950 flex items-center justify-center p-3.5 min-[375px]:p-5 sm:p-6 lg:p-8 selection:bg-blue-500 selection:text-white">
-      {/* Container Card Login Responsif */}
       <div className="bg-slate-900/90 border border-slate-800/80 p-5 min-[375px]:p-6 sm:p-10 rounded-2xl sm:rounded-3xl w-full max-w-md shadow-2xl backdrop-blur-xl relative overflow-hidden transition-all duration-300">
-        {/* Ambient Radial Glow Latar Belakang */}
         <div className="absolute -top-12 left-1/2 -translate-x-1/2 w-48 h-48 bg-blue-600/15 rounded-full blur-3xl pointer-events-none" />
 
-        {/* Header Terpusat: Floating Logo & Dynamic Glow */}
         <div className="text-center mb-6 sm:mb-8 relative z-10 flex flex-col items-center">
           <div className="relative mb-3.5 group">
             <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full p-[2px] bg-slate-800 border border-slate-700/80 group-hover:bg-gradient-to-tr group-hover:from-blue-600 group-hover:via-indigo-500 group-hover:to-cyan-400 group-hover:border-transparent group-hover:shadow-[0_0_25px_rgba(37,99,235,0.55)] transition-all duration-300">
@@ -129,7 +124,6 @@ export default function LoginPage() {
                   alt="MatrixPaint Logo"
                   width={160}
                   height={160}
-                  quality={100}
                   unoptimized
                   className="w-full h-full object-cover rounded-full group-hover:scale-110 transition-transform duration-300"
                   priority
@@ -146,7 +140,6 @@ export default function LoginPage() {
           </p>
         </div>
 
-        {/* Banner Alert Pesan Error */}
         {errorMsg && (
           <div className="mb-5 p-3.5 bg-red-500/10 border border-red-500/30 text-red-400 rounded-xl text-xs font-medium flex items-start gap-2.5 relative z-10">
             <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
@@ -154,7 +147,6 @@ export default function LoginPage() {
           </div>
         )}
 
-        {/* Form Login */}
         <form onSubmit={handleLogin} className="space-y-4 sm:space-y-5 relative z-10">
           <div>
             <label
@@ -168,7 +160,7 @@ export default function LoginPage() {
               type="email"
               required
               autoComplete="email"
-              placeholder="contoh: admin@matrixpaint.com"
+              placeholder="contoh: kasir@matrixpaint.com"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               className="w-full px-3.5 sm:px-4 py-3 sm:py-3.5 bg-slate-950/70 border border-slate-800/90 rounded-xl text-xs sm:text-sm text-white placeholder-slate-600 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all duration-200"
@@ -223,7 +215,6 @@ export default function LoginPage() {
           </button>
         </form>
 
-        {/* Footer Link: Credit Matrix Labs */}
         <div className="mt-7 sm:mt-8 pt-5 border-t border-slate-800/80 text-center relative z-10">
           <p className="text-[11px] text-slate-500 font-medium tracking-wide">
             Powered by{' '}

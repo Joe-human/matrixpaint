@@ -16,14 +16,14 @@ import {
 
 interface RecentSale {
   id: string
-  invoice_number: string
+  invoice_no: string
   total_amount: number
   payment_method: string
   created_at: string
   cashier_name: string
 }
 
-export default function AdminDashboardPage() {
+export default function PosAdminOverviewPage() {
   const [totalOmzet, setTotalOmzet] = useState(0)
   const [totalSales, setTotalSales] = useState(0)
   const [totalProducts, setTotalProducts] = useState(0)
@@ -36,10 +36,9 @@ export default function AdminDashboardPage() {
       if (isManualRefresh) setRefreshing(true)
       else setLoading(true)
 
-      // 1. Fetch 5 transaksi terakhir beserta relasi kasir
       const { data: recentData, error: recentError } = await supabase
         .from('transactions')
-        .select('id, invoice_number, receipt_number, total_amount, payment_method, created_at, users(name)')
+        .select('id, invoice_no, total_amount, payment_method, created_at, users(name)')
         .order('created_at', { ascending: false })
         .limit(5)
 
@@ -49,7 +48,7 @@ export default function AdminDashboardPage() {
         setRecentSales(
           recentData.map((tx: any) => ({
             id: tx.id,
-            invoice_number: tx.invoice_number || tx.receipt_number || `INV-${String(tx.id).slice(0, 6).toUpperCase()}`,
+            invoice_no: tx.invoice_no || `INV-${String(tx.id).slice(0, 6).toUpperCase()}`,
             total_amount: Number(tx.total_amount || 0),
             payment_method: tx.payment_method || 'cash',
             created_at: tx.created_at,
@@ -58,7 +57,6 @@ export default function AdminDashboardPage() {
         )
       }
 
-      // 2. Fetch agregasi omzet & jumlah transaksi
       const { data: allAmounts, count: salesCount, error: sumError } = await supabase
         .from('transactions')
         .select('total_amount', { count: 'exact' })
@@ -69,7 +67,6 @@ export default function AdminDashboardPage() {
       const total = (allAmounts || []).reduce((sum, s: any) => sum + Number(s.total_amount || 0), 0)
       setTotalOmzet(total)
 
-      // 3. Fetch jumlah produk master
       const { count: productCount, error: prodError } = await supabase
         .from('products')
         .select('*', { count: 'exact', head: true })
@@ -77,7 +74,7 @@ export default function AdminDashboardPage() {
       if (prodError) throw prodError
       setTotalProducts(productCount || 0)
     } catch (err) {
-      console.error('Gagal memuat ringkasan admin:', err)
+      console.error('Gagal memuat ringkasan operasional:', err)
     } finally {
       setLoading(false)
       setRefreshing(false)
@@ -102,14 +99,13 @@ export default function AdminDashboardPage() {
 
   return (
     <div className="p-3 min-[375px]:p-4 sm:p-6 lg:p-8 pb-24 md:pb-8 max-w-7xl mx-auto space-y-5 sm:space-y-7">
-      {/* HEADER */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-lg min-[375px]:text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
-            Pusat Operasional Admin
+            Operasional &amp; Manajemen Toko
           </h1>
           <p className="text-[11px] sm:text-xs text-slate-500 mt-1">
-            Ringkasan indikator bisnis dan aktivitas transaksi terkini.
+            Ringkasan penjualan, katalog produk, stok cabang, PO, dan laporan.
           </p>
         </div>
 
@@ -134,9 +130,7 @@ export default function AdminDashboardPage() {
         </div>
       ) : (
         <>
-          {/* TOP METRICS CARDS */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 sm:gap-5">
-            {/* Card 1: Total Omzet */}
             <div className="bg-white p-4 min-[375px]:p-5 sm:p-6 rounded-2xl border border-slate-200/90 shadow-sm flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
@@ -154,7 +148,6 @@ export default function AdminDashboardPage() {
               </div>
             </div>
 
-            {/* Card 2: Katalog Produk */}
             <div className="bg-white p-4 min-[375px]:p-5 sm:p-6 rounded-2xl border border-slate-200/90 shadow-sm flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
@@ -164,10 +157,10 @@ export default function AdminDashboardPage() {
                   {totalProducts.toLocaleString('id-ID')} Item
                 </h2>
                 <Link
-                  href="/dashboard/admin/products"
+                  href="/pos/admin/products"
                   className="inline-flex items-center gap-1 text-xs text-blue-600 font-semibold mt-2 hover:underline"
                 >
-                  <span>Kelola Katalog & Stok</span>
+                  <span>Kelola Katalog &amp; Stok</span>
                   <ArrowRight className="w-3.5 h-3.5" />
                 </Link>
               </div>
@@ -176,7 +169,6 @@ export default function AdminDashboardPage() {
               </div>
             </div>
 
-            {/* Card 3: Modul Laporan */}
             <div className="bg-white p-4 min-[375px]:p-5 sm:p-6 rounded-2xl border border-slate-200/90 shadow-sm flex flex-col justify-between sm:col-span-2 lg:col-span-1">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
@@ -184,7 +176,7 @@ export default function AdminDashboardPage() {
                     Modul Laporan
                   </p>
                   <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                    Rekap Harian, Bulanan, Tahunan & Export CSV
+                    Rekap Harian, Bulanan, Tahunan &amp; Export CSV
                   </p>
                 </div>
                 <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
@@ -193,7 +185,7 @@ export default function AdminDashboardPage() {
               </div>
 
               <Link
-                href="/dashboard/admin/reports"
+                href="/pos/admin/reports"
                 className="mt-4 inline-flex items-center justify-center gap-1.5 py-2.5 bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white font-semibold rounded-xl text-xs transition shadow-sm"
               >
                 <BarChart3 className="w-3.5 h-3.5" />
@@ -202,7 +194,6 @@ export default function AdminDashboardPage() {
             </div>
           </div>
 
-          {/* TRANSAKSI TERKINI */}
           <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
             <div className="p-4 sm:px-6 border-b border-slate-100 flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
@@ -212,7 +203,7 @@ export default function AdminDashboardPage() {
                 </h2>
               </div>
               <Link
-                href="/dashboard/admin/reports"
+                href="/pos/admin/reports"
                 className="inline-flex items-center gap-1 text-[11px] sm:text-xs text-blue-600 font-semibold hover:underline shrink-0"
               >
                 <span>Lihat Rekap</span>
@@ -226,19 +217,15 @@ export default function AdminDashboardPage() {
                 <p className="text-xs sm:text-sm font-semibold text-slate-600">
                   Belum ada transaksi tercatat
                 </p>
-                <p className="text-[11px] text-slate-400">
-                  Transaksi baru dari kasir akan otomatis muncul di sini.
-                </p>
               </div>
             ) : (
               <>
-                {/* TAMPILAN MOBILE (< 768px): CARD LIST */}
                 <div className="md:hidden divide-y divide-slate-100">
                   {recentSales.map((tx) => (
                     <div key={tx.id} className="p-3.5 min-[375px]:p-4 space-y-2">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono text-xs font-bold text-slate-900 truncate">
-                          {tx.invoice_number}
+                          {tx.invoice_no}
                         </span>
                         <span className="bg-slate-100 text-slate-700 px-2 py-0.5 rounded text-[10px] font-semibold uppercase border border-slate-200 shrink-0">
                           {tx.payment_method}
@@ -265,7 +252,6 @@ export default function AdminDashboardPage() {
                   ))}
                 </div>
 
-                {/* TAMPILAN DESKTOP / TABLET (>= 768px): TABEL */}
                 <div className="hidden md:block overflow-x-auto">
                   <table className="w-full text-left border-collapse text-xs sm:text-sm">
                     <thead>
@@ -281,7 +267,7 @@ export default function AdminDashboardPage() {
                       {recentSales.map((tx) => (
                         <tr key={tx.id} className="hover:bg-slate-50/70 transition-colors">
                           <td className="py-3.5 px-5 font-mono font-bold text-slate-900 whitespace-nowrap">
-                            {tx.invoice_number}
+                            {tx.invoice_no}
                           </td>
                           <td className="py-3.5 px-5 text-slate-500 whitespace-nowrap">
                             {formatDate(tx.created_at)}

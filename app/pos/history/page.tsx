@@ -29,6 +29,10 @@ interface SaleRecord {
   subtotal_amount?: number | null
   discount_amount?: number | null
   total_amount: number
+  paid_amount?: number | null
+  change_amount?: number | null
+  change_method?: string | null
+  remaining_debt?: number | null
   payment_method: string
   payment_status: 'paid' | 'unpaid'
   customer_name?: string | null
@@ -119,6 +123,10 @@ export default function SalesHistoryPage() {
             subtotal_amount,
             discount_amount,
             total_amount,
+            paid_amount,
+            change_amount,
+            change_method,
+            remaining_debt,
             payment_method,
             payment_status,
             customer_name,
@@ -209,6 +217,7 @@ export default function SalesHistoryPage() {
         .update({
           payment_status: 'paid',
           payment_method: settleMethod,
+          remaining_debt: 0,
         })
         .eq('id', target.id)
         .select()
@@ -276,6 +285,16 @@ export default function SalesHistoryPage() {
       sale.subtotal_amount !== null && sale.subtotal_amount !== undefined
         ? Number(sale.subtotal_amount)
         : Number(sale.total_amount) + discount
+    const paidAmt = Number(sale.paid_amount || 0)
+    const changeAmt = Number(sale.change_amount || 0)
+    const sisaHutang =
+      sale.payment_status === 'unpaid'
+        ? Number(
+            sale.remaining_debt !== null && sale.remaining_debt !== undefined
+              ? sale.remaining_debt
+              : sale.total_amount
+          )
+        : 0
 
     return (
       <div className="space-y-4 text-xs">
@@ -350,6 +369,29 @@ export default function SalesHistoryPage() {
               Rp {Number(sale.total_amount).toLocaleString('id-ID')}
             </span>
           </div>
+
+          {sale.payment_status === 'paid' && paidAmt > 0 && (
+            <div className="flex justify-between items-center text-xs text-slate-500">
+              <span>Dibayar:</span>
+              <span>Rp {paidAmt.toLocaleString('id-ID')}</span>
+            </div>
+          )}
+
+          {changeAmt > 0 && (
+            <div className="flex justify-between items-center text-xs font-semibold text-indigo-600">
+              <span>
+                Kembalian ({sale.change_method === 'transfer' ? 'Transfer' : 'Tunai'}):
+              </span>
+              <span>Rp {changeAmt.toLocaleString('id-ID')}</span>
+            </div>
+          )}
+
+          {sale.payment_status === 'unpaid' && (
+            <div className="flex justify-between items-center text-xs font-bold text-amber-700 bg-amber-50 px-2.5 py-1.5 rounded-lg border border-amber-200">
+              <span>Sisa Hutang Nota Ini:</span>
+              <span>Rp {sisaHutang.toLocaleString('id-ID')}</span>
+            </div>
+          )}
         </div>
 
         <div className="space-y-2 pt-1">
@@ -360,7 +402,7 @@ export default function SalesHistoryPage() {
               className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition inline-flex items-center justify-center gap-1.5 shadow-sm shadow-emerald-600/20"
             >
               <CheckCircle2 className="w-4 h-4" />
-              <span>Tandai Bon Lunas</span>
+              <span>Tandai Nota Ini Lunas</span>
             </button>
           )}
 
@@ -557,6 +599,7 @@ export default function SalesHistoryPage() {
                   {filteredSales.map((sale) => {
                     const isSelected = selectedSale?.id === sale.id
                     const discount = Number(sale.discount_amount || 0)
+                    const changeAmt = Number(sale.change_amount || 0)
                     return (
                       <div
                         key={sale.id}
@@ -590,10 +633,15 @@ export default function SalesHistoryPage() {
                         </div>
 
                         <div className="flex items-center justify-between gap-2 pt-1">
-                          <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                          <div className="flex items-center gap-2 text-[11px] text-slate-400 flex-wrap">
                             <span className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded font-semibold uppercase text-[10px]">
                               {sale.payment_method}
                             </span>
+                            {changeAmt > 0 && sale.change_method === 'transfer' && (
+                              <span className="px-1.5 py-0.5 bg-indigo-50 text-indigo-700 rounded text-[10px] font-semibold">
+                                Kembali TF
+                              </span>
+                            )}
                             <span className="inline-flex items-center gap-1">
                               <Calendar className="w-3 h-3" />
                               <span>
@@ -638,6 +686,7 @@ export default function SalesHistoryPage() {
                       {filteredSales.map((sale) => {
                         const isSelected = selectedSale?.id === sale.id
                         const discount = Number(sale.discount_amount || 0)
+                        const changeAmt = Number(sale.change_amount || 0)
                         return (
                           <tr
                             key={sale.id}
@@ -659,10 +708,21 @@ export default function SalesHistoryPage() {
                                 timeStyle: 'short',
                               })}
                             </td>
-                            <td className="py-3.5 px-5 uppercase whitespace-nowrap">
-                              <span className="px-2.5 py-1 bg-slate-100 text-slate-700 rounded-md font-semibold text-[11px]">
+                            <td className="py-3.5 px-5 uppercase whitespace-nowrap space-y-1">
+                              <span className="px-2.5 py-1 bg-slate-100 text-slate-700 rounded-md font-semibold text-[11px] inline-block">
                                 {sale.payment_method}
                               </span>
+                              {changeAmt > 0 && (
+                                <span
+                                  className={`block text-[10px] font-semibold normal-case ${
+                                    sale.change_method === 'transfer'
+                                      ? 'text-indigo-600'
+                                      : 'text-slate-500'
+                                  }`}
+                                >
+                                  Kembali {sale.change_method === 'transfer' ? 'Transfer' : 'Tunai'}
+                                </span>
+                              )}
                             </td>
                             <td className="py-3.5 px-5 text-center whitespace-nowrap">
                               <span
@@ -1080,7 +1140,7 @@ export default function SalesHistoryPage() {
                 <CheckCircle2 className="w-5 h-5" />
               </div>
               <div className="min-w-0">
-                <h3 className="text-sm font-bold text-slate-900">Tandai Transaksi Lunas?</h3>
+                <h3 className="text-sm font-bold text-slate-900">Tandai Nota Ini Lunas?</h3>
                 <p className="text-xs text-slate-500 mt-1 break-words leading-relaxed">
                   Konfirmasi pelunasan bon{' '}
                   <span className="font-mono font-bold text-slate-800">
@@ -1092,7 +1152,10 @@ export default function SalesHistoryPage() {
                   </span>{' '}
                   senilai{' '}
                   <span className="font-bold text-blue-600">
-                    Rp {Number(confirmSettleSale.total_amount).toLocaleString('id-ID')}
+                    Rp{' '}
+                    {Number(
+                      confirmSettleSale.remaining_debt ?? confirmSettleSale.total_amount
+                    ).toLocaleString('id-ID')}
                   </span>
                   .
                 </p>

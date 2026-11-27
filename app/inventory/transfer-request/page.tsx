@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { supabase } from '@/lib/supabase'
 import {
   ArrowLeftRight,
@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   XCircle,
   Clock,
+  Truck,
   AlertCircle,
   X,
   Loader2,
@@ -16,6 +17,9 @@ import {
   MapPin,
   Building2,
   Calendar,
+  Search,
+  ChevronDown,
+  Check,
 } from 'lucide-react'
 
 interface Outlet {
@@ -54,7 +58,13 @@ export default function TransferRequestPage() {
     outletName: string
   } | null>(null)
   const [targetOutlet, setTargetOutlet] = useState('')
+
+  // State Pencarian & Pemilihan Produk (Searchable Combobox)
   const [selectedProduct, setSelectedProduct] = useState('')
+  const [productSearch, setProductSearch] = useState('')
+  const [isProductDropdownOpen, setIsProductDropdownOpen] = useState(false)
+  const dropdownRef = useRef<HTMLDivElement>(null)
+
   const [qty, setQty] = useState('')
 
   const [submitting, setSubmitting] = useState(false)
@@ -69,6 +79,17 @@ export default function TransferRequestPage() {
     }, 5000)
   }
 
+  // Tutup dropdown saat klik di luar area combobox
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
+        setIsProductDropdownOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside)
+    return () => document.removeEventListener('mousedown', handleClickOutside)
+  }, [])
+
   const fetchTransferHistory = useCallback(async (outletId: string, isManual = false) => {
     if (isManual) setRefreshingHistory(true)
     try {
@@ -79,7 +100,7 @@ export default function TransferRequestPage() {
           qty,
           status,
           created_at,
-          from_outlet:outlets!stock_transfers_from_outlet_id_fkey(name),
+          from_outlet:outlets!from_outlet_id(name),
           products(name, sku, unit)
         `)
         .eq('to_outlet_id', outletId)
@@ -141,10 +162,37 @@ export default function TransferRequestPage() {
     initForm()
   }, [initForm])
 
+  const filteredProducts = products.filter((p) => {
+    const q = productSearch.toLowerCase().trim()
+    if (!q) return true
+    return (
+      p.name.toLowerCase().includes(q) ||
+      p.sku.toLowerCase().includes(q) ||
+      (p.brand || '').toLowerCase().includes(q)
+    )
+  })
+
+  const handleSelectProduct = (item: ProductMaster) => {
+    setSelectedProduct(item.id)
+    setProductSearch(`[${item.sku}] ${item.name}`)
+    setIsProductDropdownOpen(false)
+  }
+
+  const handleClearSelectedProduct = () => {
+    setSelectedProduct('')
+    setProductSearch('')
+    setIsProductDropdownOpen(true)
+  }
+
   const handleCreateRequest = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!staffInfo) {
       showFeedback('error', 'Sesi pengguna tidak valid atau outlet belum terhubung.')
+      return
+    }
+
+    if (!selectedProduct) {
+      showFeedback('error', 'Pilih produk cat dari daftar pencarian terlebih dahulu.')
       return
     }
 
@@ -174,10 +222,11 @@ export default function TransferRequestPage() {
 
       showFeedback(
         'success',
-        'Pengajuan permintaan barang berhasil dikirim! Menunggu persetujuan Admin Pusat.'
+        'Permintaan transfer stok berhasil dikirim ke gudang cabang pengirim!'
       )
       setQty('')
       setSelectedProduct('')
+      setProductSearch('')
       setTargetOutlet('')
       await fetchTransferHistory(staffInfo.outletId)
     } catch (err: any) {
@@ -198,20 +247,20 @@ export default function TransferRequestPage() {
     if (status === 'approved') {
       return (
         <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase bg-blue-50 text-blue-700 border border-blue-200 inline-flex items-center gap-1">
-          <CheckCircle2 className="w-3 h-3" /> Disetujui (Kirim)
+          <Truck className="w-3 h-3" /> Dikirim (Siap Terima)
         </span>
       )
     }
     if (status === 'rejected') {
       return (
         <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase bg-rose-50 text-rose-700 border border-rose-200 inline-flex items-center gap-1">
-          <XCircle className="w-3 h-3" /> Ditolak
+          <XCircle className="w-3 h-3" /> Ditolak Gudang
         </span>
       )
     }
     return (
       <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase bg-amber-50 text-amber-700 border border-amber-200 inline-flex items-center gap-1">
-        <Clock className="w-3 h-3" /> Menunggu
+        <Clock className="w-3 h-3" /> Menunggu Pengirim
       </span>
     )
   }
@@ -287,23 +336,90 @@ export default function TransferRequestPage() {
               </select>
             </div>
 
-            <div>
+            {/* SEARCHABLE COMBOBOX PILIH PRODUK */}
+            <div ref={dropdownRef} className="relative">
               <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Produk Cat Yang Dibutuhkan *
+                Cari &amp; Pilih Produk Cat *
               </label>
-              <select
-                required
-                value={selectedProduct}
-                onChange={(e) => setSelectedProduct(e.target.value)}
-                className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-xs text-slate-800 bg-slate-50 focus:outline-none focus:bg-white focus:border-blue-500 transition"
-              >
-                <option value="">-- Pilih Produk Cat --</option>
-                {products.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    [{p.sku}] {p.name}
-                  </option>
-                ))}
-              </select>
+
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  placeholder="Ketik nama cat, merek, atau SKU..."
+                  value={productSearch}
+                  onFocus={() => setIsProductDropdownOpen(true)}
+                  onChange={(e) => {
+                    setProductSearch(e.target.value)
+                    setSelectedProduct('')
+                    setIsProductDropdownOpen(true)
+                  }}
+                  className={`w-full pl-9 pr-14 py-2.5 border rounded-xl text-xs text-slate-800 bg-slate-50 focus:outline-none focus:bg-white transition ${
+                    selectedProduct
+                      ? 'border-blue-500 ring-1 ring-blue-500/20 font-semibold'
+                      : 'border-slate-200 focus:border-blue-500'
+                  }`}
+                />
+
+                <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+                  {(productSearch || selectedProduct) && (
+                    <button
+                      type="button"
+                      onClick={handleClearSelectedProduct}
+                      className="p-1 text-slate-400 hover:text-slate-700 rounded-md"
+                      title="Hapus pilihan"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setIsProductDropdownOpen((prev) => !prev)}
+                    className="p-1 text-slate-400 hover:text-slate-700 rounded-md"
+                    aria-label="Buka daftar produk"
+                  >
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 transition-transform ${
+                        isProductDropdownOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              {/* LIST DROPDOWN HASIL PENCARIAN */}
+              {isProductDropdownOpen && (
+                <div className="absolute z-30 mt-1.5 w-full bg-white border border-slate-200 rounded-xl shadow-xl max-h-60 overflow-y-auto divide-y divide-slate-100">
+                  {filteredProducts.length === 0 ? (
+                    <div className="px-3.5 py-4 text-center text-xs text-slate-400">
+                      Produk &ldquo;{productSearch}&rdquo; tidak ditemukan
+                    </div>
+                  ) : (
+                    filteredProducts.map((p) => {
+                      const isSelected = p.id === selectedProduct
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => handleSelectProduct(p)}
+                          className={`w-full text-left px-3.5 py-2.5 text-xs transition flex items-center justify-between gap-2 hover:bg-blue-50/70 ${
+                            isSelected ? 'bg-blue-50 text-blue-700' : 'text-slate-800'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="font-semibold truncate">{p.name}</p>
+                            <p className="text-[10px] text-slate-400 font-mono">
+                              SKU: {p.sku}
+                              {p.brand ? ` • ${p.brand}` : ''}
+                            </p>
+                          </div>
+                          {isSelected && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                        </button>
+                      )
+                    })
+                  )}
+                </div>
+              )}
             </div>
 
             <div>
@@ -313,7 +429,8 @@ export default function TransferRequestPage() {
               <input
                 type="number"
                 required
-                min="1"
+                min="0.01"
+                step="any"
                 placeholder="Contoh: 10"
                 value={qty}
                 onChange={(e) => setQty(e.target.value)}
@@ -331,7 +448,7 @@ export default function TransferRequestPage() {
               ) : (
                 <Send className="w-3.5 h-3.5" />
               )}
-              <span>{submitting ? 'Mengirim Pengajuan...' : 'Kirim Pengajuan Ke Pusat'}</span>
+              <span>{submitting ? 'Mengirim Permintaan...' : 'Kirim Permintaan Ke Gudang'}</span>
             </button>
           </form>
         </div>

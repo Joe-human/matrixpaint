@@ -50,7 +50,7 @@ export default function POSShiftPage() {
   const [showConfirmClose, setShowConfirmClose] = useState(false)
 
   // Metric Realtime Shift
-  const [cashSales, setCashSales] = useState(0)
+  const [cashDrawerDelta, setCashDrawerDelta] = useState(0)
   const [nonCashSales, setNonCashSales] = useState(0)
   const [unpaidSales, setUnpaidSales] = useState(0)
   const [operationalExpenses, setOperationalExpenses] = useState(0)
@@ -68,31 +68,47 @@ export default function POSShiftPage() {
 
   const fetchShiftTransactions = useCallback(
     async (startTime: string, outletId: string, cashierId: string) => {
-      // 1. Ambil transaksi penjualan selama shift
+      // 1. Ambil transaksi penjualan selama shift (termasuk logika kembalian tunai vs transfer)
       const { data: txs } = await supabase
         .from('transactions')
-        .select('total_amount, payment_method, payment_status')
+        .select(
+          'total_amount, paid_amount, change_amount, change_method, payment_method, payment_status'
+        )
         .eq('outlet_id', outletId)
         .eq('cashier_id', cashierId)
         .gte('created_at', startTime)
 
       if (txs) {
-        let cash = 0
+        let netDrawerCash = 0
         let nonCash = 0
         let unpaid = 0
 
-        txs.forEach((tx) => {
-          const amt = Number(tx.total_amount || 0)
+        txs.forEach((tx: any) => {
+          const total = Number(tx.total_amount || 0)
+          const paid = Number(tx.paid_amount || total)
+          const change = Number(tx.change_amount || 0)
+          const chMethod = tx.change_method || 'cash'
+
           if (tx.payment_status === 'unpaid' || tx.payment_method === 'piutang') {
-            unpaid += amt
+            unpaid += total
           } else if (tx.payment_method === 'cash') {
-            cash += amt
+            // Uang tunai masuk laci dikurangi kembalian JIKA kembaliannya juga tunai
+            netDrawerCash += paid - (chMethod === 'cash' ? change : 0)
+            if (chMethod === 'transfer' && change > 0) {
+              // Selisih kembalian dikirim via transfer
+              nonCash -= change
+            }
           } else {
-            nonCash += amt
+            // Pembayaran QRIS / Bank
+            nonCash += paid
+            if (chMethod === 'cash' && change > 0) {
+              // Pelanggan transfer lebih lalu minta kembalian uang cash dari laci
+              netDrawerCash -= change
+            }
           }
         })
 
-        setCashSales(cash)
+        setCashDrawerDelta(netDrawerCash)
         setNonCashSales(nonCash)
         setUnpaidSales(unpaid)
       }
@@ -201,7 +217,7 @@ export default function POSShiftPage() {
       if (error) throw error
       setActiveShift(data as ShiftData)
       setInitialCashInput('')
-      setCashSales(0)
+      setCashDrawerDelta(0)
       setNonCashSales(0)
       setUnpaidSales(0)
       setOperationalExpenses(0)
@@ -231,7 +247,7 @@ export default function POSShiftPage() {
 
     const expectedCash = Math.max(
       0,
-      Number(activeShift.initial_cash || 0) + cashSales - operationalExpenses
+      Number(activeShift.initial_cash || 0) + cashDrawerDelta - operationalExpenses
     )
     const actualCash = Number(actualCashInput) || 0
 
@@ -252,7 +268,7 @@ export default function POSShiftPage() {
       setShowConfirmClose(false)
       setActiveShift(null)
       setActualCashInput('')
-      setCashSales(0)
+      setCashDrawerDelta(0)
       setNonCashSales(0)
       setUnpaidSales(0)
       setOperationalExpenses(0)
@@ -267,7 +283,7 @@ export default function POSShiftPage() {
 
   const openingCashDisplay = Number(activeShift?.initial_cash || 0)
   const expectedCashTotal = activeShift
-    ? Math.max(0, openingCashDisplay + cashSales - operationalExpenses)
+    ? Math.max(0, openingCashDisplay + cashDrawerDelta - operationalExpenses)
     : 0
   const actualCashNum = Number(actualCashInput) || 0
   const cashDifference = actualCashNum - expectedCashTotal
@@ -439,11 +455,16 @@ export default function POSShiftPage() {
 
             <div className="bg-white p-4 rounded-2xl border border-slate-200/90 shadow-sm flex flex-col justify-between">
               <div className="flex items-center justify-between gap-2">
-                <p className="text-[10px] font-bold text-slate-400 uppercase">Penjualan Tunai</p>
+                <p className="text-[10px] font-bold text-slate-400 uppercase">Arus Tunai Laci</p>
                 <Banknote className="w-4 h-4 text-emerald-500 shrink-0" />
               </div>
-              <p className="text-base sm:text-lg font-extrabold text-emerald-600 mt-2 truncate">
-                Rp {cashSales.toLocaleString('id-ID')}
+              <p
+                className={`text-base sm:text-lg font-extrabold mt-2 truncate ${
+                  cashDrawerDelta >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                }`}
+              >
+                {cashDrawerDelta >= 0 ? '' : '- '}Rp{' '}
+                {Math.abs(cashDrawerDelta).toLocaleString('id-ID')}
               </p>
             </div>
 
@@ -500,9 +521,14 @@ export default function POSShiftPage() {
                 </span>
               </div>
               <div className="flex justify-between items-center gap-2">
-                <span className="text-slate-500">Penjualan Tunai (Cash)</span>
-                <span className="font-semibold text-emerald-600">
-                  + Rp {cashSales.toLocaleString('id-ID')}
+                <span className="text-slate-500">Arus Kas Tunai (Netto)</span>
+                <span
+                  className={`font-semibold ${
+                    cashDrawerDelta >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                  }`}
+                >
+                  {cashDrawerDelta >= 0 ? '+ ' : '- '}Rp{' '}
+                  {Math.abs(cashDrawerDelta).toLocaleString('id-ID')}
                 </span>
               </div>
               <div className="flex justify-between items-center gap-2">

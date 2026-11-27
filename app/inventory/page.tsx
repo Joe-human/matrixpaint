@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { supabase } from '@/lib/supabase'
 import {
   Warehouse,
@@ -36,6 +36,15 @@ export default function InventoryPage() {
     role: string
   } | null>(null)
 
+  const isMountedRef = useRef(true)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
+
   const fetchInventory = useCallback(async (isManualRefresh = false) => {
     try {
       if (isManualRefresh) {
@@ -48,7 +57,7 @@ export default function InventoryPage() {
       const {
         data: { session },
       } = await supabase.auth.getSession()
-      if (!session) return
+      if (!session || !isMountedRef.current) return
 
       // 2. Ambil profil staf dan nama cabangnya
       const { data: userData } = await supabase
@@ -56,6 +65,8 @@ export default function InventoryPage() {
         .select('name, role, outlet_id, outlets(name)')
         .eq('email', session.user.email)
         .single()
+
+      if (!isMountedRef.current) return
 
       if (userData) {
         setStaffInfo({
@@ -80,7 +91,9 @@ export default function InventoryPage() {
 
         const { data, error } = await query
 
+        if (!isMountedRef.current) return
         if (error) throw error
+
         if (data) {
           const formatted = data
             .filter((item: any) => item.products)
@@ -99,8 +112,10 @@ export default function InventoryPage() {
     } catch (error) {
       console.error('Gagal memuat inventory:', error)
     } finally {
-      setLoading(false)
-      setRefreshing(false)
+      if (isMountedRef.current) {
+        setLoading(false)
+        setRefreshing(false)
+      }
     }
   }, [])
 
@@ -133,7 +148,7 @@ export default function InventoryPage() {
         <div className="min-w-0">
           <h1 className="text-lg min-[375px]:text-xl sm:text-2xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
             <Warehouse className="w-5 h-5 sm:w-6 sm:h-6 text-blue-600 shrink-0" />
-            <span>Manajemen Stok & Gudang Cabang</span>
+            <span>Manajemen Stok &amp; Gudang Cabang</span>
           </h1>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] sm:text-xs text-slate-500 mt-1.5">
             <span className="inline-flex items-center gap-1">

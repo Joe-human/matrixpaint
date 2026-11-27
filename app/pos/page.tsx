@@ -30,6 +30,7 @@ import {
   History,
   Vault,
   Lock,
+  ArrowLeftRight,
 } from 'lucide-react'
 
 interface ProductItem {
@@ -54,6 +55,14 @@ interface ActiveShift {
   status: string
 }
 
+interface ExistingDebtor {
+  key: string
+  name: string
+  phone: string
+  totalDebt: number
+  unpaidCount: number
+}
+
 const EXPENSE_CATEGORIES = [
   'Bensin / Transportasi',
   'Plastik & Packing',
@@ -68,6 +77,7 @@ export default function POSPage() {
   const [searchQuery, setSearchQuery] = useState('')
   const [loading, setLoading] = useState(true)
   const [activeShift, setActiveShift] = useState<ActiveShift | null>(null)
+  const [existingDebtors, setExistingDebtors] = useState<ExistingDebtor[]>([])
   const [cashierInfo, setCashierInfo] = useState<{
     id: string
     name: string
@@ -100,9 +110,11 @@ export default function POSPage() {
   // State Diskon Nominal Manual & Payment
   const [discountInput, setDiscountInput] = useState('')
   const [paymentMethod, setPaymentMethod] = useState<'cash' | 'qris' | 'transfer' | 'piutang'>('cash')
-  const [cashGiven, setCashGiven] = useState('')
+  const [paidAmountInput, setPaidAmountInput] = useState('')
+  const [changeMethod, setChangeMethod] = useState<'cash' | 'transfer'>('cash')
   const [customerName, setCustomerName] = useState('')
   const [customerPhone, setCustomerPhone] = useState('')
+  const [showDebtorSuggestions, setShowDebtorSuggestions] = useState(false)
   const [processing, setProcessing] = useState(false)
 
   // Modal Cetak Struk
@@ -143,21 +155,62 @@ export default function POSPage() {
         companyId: userData.company_id,
       })
 
-      // 1. Cek Shift Aktif cabang ini
+      // 1. Cek Shift Aktif cabang ini & ambil daftar pelanggan piutang yang pernah tercatat
       if (currentOutletId) {
-        const { data: shiftData, error: shiftErr } = await supabase
-          .from('cashier_shifts')
-          .select('id, start_time, initial_cash, status')
-          .eq('outlet_id', currentOutletId)
-          .eq('status', 'open')
-          .order('start_time', { ascending: false })
-          .limit(1)
-          .maybeSingle()
+        const [shiftRes, debtorRes] = await Promise.all([
+          supabase
+            .from('cashier_shifts')
+            .select('id, start_time, initial_cash, status')
+            .eq('outlet_id', currentOutletId)
+            .eq('status', 'open')
+            .order('start_time', { ascending: false })
+            .limit(1)
+            .maybeSingle(),
+          supabase
+            .from('transactions')
+            .select('customer_name, customer_phone, payment_status, total_amount, remaining_debt')
+            .eq('outlet_id', currentOutletId)
+            .not('customer_name', 'is', null)
+            .neq('customer_name', 'Pelanggan Umum')
+            .order('created_at', { ascending: false }),
+        ])
 
-        if (shiftErr) {
-          console.error('Gagal cek shift aktif:', shiftErr)
+        setActiveShift(shiftRes.data || null)
+
+        if (debtorRes.data) {
+          const map = new Map<string, ExistingDebtor>()
+          debtorRes.data.forEach((row: any) => {
+            const rawName = (row.customer_name || '').trim()
+            if (!rawName) return
+            const normKey = rawName.toLowerCase()
+            const debtVal =
+              row.payment_status === 'unpaid'
+                ? Number(
+                    row.remaining_debt !== null && row.remaining_debt !== undefined
+                      ? row.remaining_debt
+                      : row.total_amount || 0
+                  )
+                : 0
+
+            const existing = map.get(normKey)
+            if (existing) {
+              existing.totalDebt += debtVal
+              if (debtVal > 0) existing.unpaidCount += 1
+              if (!existing.phone && row.customer_phone) existing.phone = row.customer_phone
+            } else {
+              map.set(normKey, {
+                key: normKey,
+                name: rawName,
+                phone: row.customer_phone || '',
+                totalDebt: debtVal,
+                unpaidCount: debtVal > 0 ? 1 : 0,
+              })
+            }
+          })
+          setExistingDebtors(
+            Array.from(map.values()).sort((a, b) => b.totalDebt - a.totalDebt)
+          )
         }
-        setActiveShift(shiftData || null)
       }
 
       // 2. Ambil daftar produk & stok cabang
@@ -186,7 +239,6 @@ export default function POSPage() {
         }
       }
 
-      // Fallback: jika outlet_stocks belum terisi untuk cabang ini, tampilkan katalog master company
       if (formattedProducts.length === 0 && userData.company_id) {
         const { data: masterProducts, error: prodErr } = await supabase
           .from('products')
@@ -273,7 +325,17 @@ export default function POSPage() {
   const resetCart = () => {
     setCart([])
     setDiscountInput('')
-    setCashGiven('')
+    setPaidAmountInput('')
+    setChangeMethod('cash')
+  }
+
+  const handleSelectPaymentMethod = (method: 'cash' | 'qris' | 'transfer' | 'piutang') => {
+    setPaymentMethod(method)
+    if (method === 'cash') {
+      setChangeMethod('cash')
+    } else if (method === 'qris' || method === 'transfer') {
+      setChangeMethod('transfer')
+    }
   }
 
   // SIMPAN PENGELUARAN OPERASIONAL (BENSIN, PARKIR, PLASTIK, DLL)
@@ -398,8 +460,25 @@ export default function POSPage() {
   const totalAmount = Math.max(0, subtotalAmount - discountAmount)
 
   const totalItemsCount = cart.length
-  const cashValue = Number(cashGiven) || 0
-  const changePreview = cashValue - totalAmount
+  const effectivePaidValue =
+    paymentMethod === 'piutang'
+      ? 0
+      : paidAmountInput === ''
+      ? paymentMethod === 'cash'
+        ? 0
+        : totalAmount
+      : Number(paidAmountInput) || 0
+  const changePreview = effectivePaidValue - totalAmount
+
+  // Cocokkan nama pelanggan bon dengan daftar pelanggan piutang yang sudah ada
+  const matchedExistingDebtor = existingDebtors.find(
+    (d) => d.key === customerName.trim().toLowerCase()
+  )
+  const filteredDebtors = existingDebtors.filter((d) => {
+    const q = customerName.trim().toLowerCase()
+    if (!q) return true
+    return d.name.toLowerCase().includes(q) || d.phone.toLowerCase().includes(q)
+  })
 
   const handleCheckout = async () => {
     if (!cashierInfo) {
@@ -418,8 +497,8 @@ export default function POSPage() {
       showFeedback('error', 'Nominal diskon tidak boleh melebihi subtotal belanja!')
       return
     }
-    if (paymentMethod === 'cash' && cashValue < totalAmount) {
-      showFeedback('error', 'Uang tunai yang diterima masih kurang dari total tagihan!')
+    if (paymentMethod !== 'piutang' && effectivePaidValue < totalAmount) {
+      showFeedback('error', 'Nominal uang yang diterima masih kurang dari total tagihan!')
       return
     }
     if (paymentMethod === 'piutang' && !customerName.trim()) {
@@ -430,8 +509,17 @@ export default function POSPage() {
     setProcessing(true)
     try {
       const invoiceNo = `INV-${Date.now().toString().slice(-8)}`
-      const changeAmount = paymentMethod === 'cash' ? Math.max(0, cashValue - totalAmount) : 0
       const isUnpaid = paymentMethod === 'piutang'
+      const finalPaid = isUnpaid ? 0 : effectivePaidValue
+      const changeAmount = isUnpaid ? 0 : Math.max(0, finalPaid - totalAmount)
+      const finalChangeMethod = changeAmount > 0 ? changeMethod : paymentMethod === 'cash' ? 'cash' : 'transfer'
+
+      // Gunakan penulisan nama kanonik jika pelanggan sudah pernah terdaftar di piutang
+      const canonicalCustomerName = isUnpaid
+        ? matchedExistingDebtor?.name || customerName.trim()
+        : customerName.trim() || 'Pelanggan Umum'
+      const canonicalPhone =
+        customerPhone.trim() || (isUnpaid ? matchedExistingDebtor?.phone || null : null)
 
       const { data: txData, error: txError } = await supabase
         .from('transactions')
@@ -444,10 +532,14 @@ export default function POSPage() {
             subtotal_amount: subtotalAmount,
             discount_amount: discountAmount,
             total_amount: totalAmount,
+            paid_amount: finalPaid,
+            change_amount: changeAmount,
+            change_method: finalChangeMethod,
+            remaining_debt: isUnpaid ? totalAmount : 0,
             payment_method: paymentMethod,
             payment_status: isUnpaid ? 'unpaid' : 'paid',
-            customer_name: customerName.trim() || 'Pelanggan Umum',
-            customer_phone: customerPhone.trim() || null,
+            customer_name: canonicalCustomerName,
+            customer_phone: canonicalPhone,
           },
         ])
         .select()
@@ -491,9 +583,11 @@ export default function POSPage() {
         created_at: new Date().toLocaleString('id-ID'),
         payment_method: paymentMethod.toUpperCase(),
         payment_status: isUnpaid ? 'BELUM LUNAS (BON)' : 'LUNAS',
-        cash_given: cashValue,
+        cash_given: finalPaid,
         change_amount: changeAmount,
-        customer_name: customerName.trim() || 'Pelanggan Umum',
+        change_method: finalChangeMethod,
+        customer_name: canonicalCustomerName,
+        previous_debt: isUnpaid ? matchedExistingDebtor?.totalDebt || 0 : 0,
         items: [...cart],
         subtotal: subtotalAmount,
         discount: discountAmount,
@@ -504,7 +598,8 @@ export default function POSPage() {
 
       setCart([])
       setDiscountInput('')
-      setCashGiven('')
+      setPaidAmountInput('')
+      setChangeMethod('cash')
       setCustomerName('')
       setCustomerPhone('')
       setIsMobileCartOpen(false)
@@ -593,6 +688,14 @@ export default function POSPage() {
               <Fuel className="w-3.5 h-3.5 text-amber-600" />
               <span>Kas Keluar</span>
             </button>
+
+            <Link
+              href="/pos/receivables"
+              className="px-3 py-2 bg-orange-50 hover:bg-orange-100 text-orange-800 border border-orange-200 rounded-xl text-xs font-bold transition inline-flex items-center justify-center gap-1.5 shrink-0"
+            >
+              <FileText className="w-3.5 h-3.5 text-orange-600" />
+              <span>Piutang / Bon</span>
+            </Link>
 
             <Link
               href="/pos/history"
@@ -814,7 +917,7 @@ export default function POSPage() {
       <div
         className={`fixed lg:static inset-x-0 bottom-0 z-40 bg-white border-t lg:border-t-0 lg:border-l border-slate-200 flex flex-col justify-between p-4 sm:p-5 shadow-2xl lg:shadow-none transition-transform duration-300 ease-in-out pb-[calc(1rem+env(safe-area-inset-bottom))] lg:pb-5 ${
           isMobileCartOpen
-            ? 'translate-y-0 max-h-[90dvh] rounded-t-3xl'
+            ? 'translate-y-0 max-h-[92dvh] rounded-t-3xl'
             : 'translate-y-full lg:translate-y-0'
         } lg:w-96 lg:h-full`}
       >
@@ -849,9 +952,9 @@ export default function POSPage() {
           </div>
 
           {/* List Items (Mendukung Input Desimal kg / liter) */}
-          <div className="space-y-2 mt-3 overflow-y-auto pr-1 flex-1 min-h-[100px]">
+          <div className="space-y-2 mt-3 overflow-y-auto pr-1 flex-1 min-h-[80px]">
             {cart.length === 0 ? (
-              <div className="text-center py-10 space-y-1">
+              <div className="text-center py-8 space-y-1">
                 <ShoppingCart className="w-7 h-7 text-slate-300 mx-auto" />
                 <p className="text-xs font-medium text-slate-500">Keranjang belanja kosong</p>
                 <p className="text-[11px] text-slate-400">
@@ -928,7 +1031,7 @@ export default function POSPage() {
         </div>
 
         {/* Form Diskon & Pembayaran */}
-        <div className="border-t border-slate-200 pt-3 space-y-2.5 mt-3 shrink-0">
+        <div className="border-t border-slate-200 pt-3 space-y-2.5 mt-3 shrink-0 overflow-y-auto max-h-[55dvh] pr-0.5">
           {/* Input Diskon Nominal Manual */}
           {cart.length > 0 && (
             <div className="bg-slate-50 border border-slate-200/80 p-2.5 rounded-xl space-y-1.5">
@@ -1002,7 +1105,7 @@ export default function POSPage() {
                 <button
                   key={m.id}
                   type="button"
-                  onClick={() => setPaymentMethod(m.id as any)}
+                  onClick={() => handleSelectPaymentMethod(m.id as any)}
                   className={`py-2 px-1 text-[11px] font-bold rounded-xl border transition cursor-pointer flex flex-col items-center justify-center gap-0.5 ${
                     active
                       ? m.id === 'piutang'
@@ -1018,14 +1121,16 @@ export default function POSPage() {
             })}
           </div>
 
-          {/* Form Tunai + Tombol Cepat */}
-          {paymentMethod === 'cash' && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <label className="text-[10px] font-bold text-slate-500 uppercase">
-                  Uang Diterima (Rp)
+          {/* Form Nominal Diterima + Kembalian Tunai / Transfer (Untuk Cash, QRIS, & Bank) */}
+          {paymentMethod !== 'piutang' && (
+            <div className="space-y-2 bg-slate-50 border border-slate-200/80 p-2.5 rounded-xl">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[10px] font-bold text-slate-600 uppercase">
+                  {paymentMethod === 'cash'
+                    ? 'Uang Tunai Diterima (Rp)'
+                    : `Nominal ${paymentMethod.toUpperCase()} Masuk (Rp)`}
                 </label>
-                {totalAmount > 0 && cashValue > 0 && (
+                {totalAmount > 0 && effectivePaidValue > 0 && (
                   <span
                     className={`text-[11px] font-bold ${
                       changePreview >= 0 ? 'text-emerald-600' : 'text-rose-600'
@@ -1040,17 +1145,21 @@ export default function POSPage() {
 
               <input
                 type="number"
-                value={cashGiven}
-                onChange={(e) => setCashGiven(e.target.value)}
-                placeholder="Masukkan nominal tunai..."
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:bg-white focus:border-blue-500 font-bold"
+                value={paidAmountInput}
+                onChange={(e) => setPaidAmountInput(e.target.value)}
+                placeholder={
+                  paymentMethod === 'cash'
+                    ? 'Masukkan nominal tunai...'
+                    : `Kosongkan jika pas Rp ${totalAmount.toLocaleString('id-ID')}`
+                }
+                className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:border-blue-500 font-bold"
               />
 
               {totalAmount > 0 && (
                 <div className="grid grid-cols-4 gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setCashGiven(String(totalAmount))}
+                    onClick={() => setPaidAmountInput(String(totalAmount))}
                     className="py-1.5 px-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg text-[10px] font-bold transition truncate"
                   >
                     Uang Pas
@@ -1059,32 +1168,143 @@ export default function POSPage() {
                     <button
                       key={nominal}
                       type="button"
-                      onClick={() => setCashGiven(String(nominal))}
-                      className="py-1.5 px-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[10px] font-semibold transition"
+                      onClick={() => setPaidAmountInput(String(nominal))}
+                      className="py-1.5 px-1 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 rounded-lg text-[10px] font-semibold transition"
                     >
                       {nominal / 1000}rb
                     </button>
                   ))}
                 </div>
               )}
+
+              {/* Opsi Kembalian Cash vs Kembalian Transfer saat ada uang lebih */}
+              {totalAmount > 0 && changePreview > 0 && (
+                <div className="pt-1.5 border-t border-slate-200/80 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="font-bold text-slate-600 uppercase flex items-center gap-1">
+                      <ArrowLeftRight className="w-3 h-3 text-indigo-600" />
+                      <span>Bentuk Kembalian</span>
+                    </span>
+                    <span className="font-extrabold text-emerald-600">
+                      Rp {changePreview.toLocaleString('id-ID')}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setChangeMethod('cash')}
+                      className={`py-1.5 px-2 rounded-lg text-[10px] font-bold border transition flex items-center justify-center gap-1 ${
+                        changeMethod === 'cash'
+                          ? 'bg-emerald-600 text-white border-emerald-500 shadow-xs'
+                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Banknote className="w-3 h-3" />
+                      <span>Kembali Cash</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setChangeMethod('transfer')}
+                      className={`py-1.5 px-2 rounded-lg text-[10px] font-bold border transition flex items-center justify-center gap-1 ${
+                        changeMethod === 'transfer'
+                          ? 'bg-indigo-600 text-white border-indigo-500 shadow-xs'
+                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <CreditCard className="w-3 h-3" />
+                      <span>Kembali Transfer</span>
+                    </button>
+                  </div>
+                  {paymentMethod === 'cash' && changeMethod === 'transfer' && (
+                    <p className="text-[10px] text-indigo-700 bg-indigo-50 px-2 py-1 rounded-md">
+                      Tukar Cash → Saldo Transfer: seluruh Rp {effectivePaidValue.toLocaleString('id-ID')} masuk laci kasir.
+                    </p>
+                  )}
+                  {paymentMethod !== 'cash' && changeMethod === 'cash' && (
+                    <p className="text-[10px] text-amber-800 bg-amber-50 px-2 py-1 rounded-md">
+                      Tukar Transfer → Cash: uang tunai Rp {changePreview.toLocaleString('id-ID')} keluar dari laci kasir.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
-          {/* Form Bon / Piutang */}
+          {/* Form Bon / Piutang dengan Auto-Link Pelanggan yang Sudah Terdaftar */}
           {paymentMethod === 'piutang' && (
-            <div className="space-y-2 bg-amber-50 p-2.5 rounded-xl border border-amber-200">
+            <div className="space-y-2 bg-amber-50 p-2.5 rounded-xl border border-amber-200 relative">
               <p className="text-[10px] font-bold text-amber-800 uppercase flex items-center gap-1">
                 <UserCheck className="w-3.5 h-3.5 text-amber-600" />
                 <span>Data Penanggung Jawab Bon</span>
               </p>
-              <input
-                type="text"
-                value={customerName}
-                onChange={(e) => setCustomerName(e.target.value)}
-                placeholder="Nama Pelanggan / Toko *"
-                className="w-full px-2.5 py-1.5 bg-white border border-amber-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-amber-500"
-                required
-              />
+
+              <div className="relative">
+                <input
+                  type="text"
+                  value={customerName}
+                  onFocus={() => setShowDebtorSuggestions(true)}
+                  onBlur={() => setTimeout(() => setShowDebtorSuggestions(false), 180)}
+                  onChange={(e) => {
+                    setCustomerName(e.target.value)
+                    setShowDebtorSuggestions(true)
+                  }}
+                  placeholder="Ketik / pilih nama pelanggan *"
+                  className="w-full px-2.5 py-1.5 bg-white border border-amber-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-amber-500 font-semibold"
+                  required
+                />
+
+                {/* Dropdown Pelanggan yang Sudah Pernah Ngebon */}
+                {showDebtorSuggestions && filteredDebtors.length > 0 && (
+                  <div className="absolute left-0 right-0 bottom-full mb-1 bg-white border border-amber-200 rounded-xl shadow-xl max-h-40 overflow-y-auto z-30 divide-y divide-slate-100">
+                    <div className="px-2.5 py-1 bg-amber-50/80 text-[9px] font-bold text-amber-800 uppercase">
+                      Pelanggan Terdaftar (Klik untuk gabung riwayat)
+                    </div>
+                    {filteredDebtors.map((d) => (
+                      <button
+                        key={d.key}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault()
+                          setCustomerName(d.name)
+                          if (d.phone) setCustomerPhone(d.phone)
+                          setShowDebtorSuggestions(false)
+                        }}
+                        className="w-full text-left px-2.5 py-1.5 hover:bg-amber-50/70 transition flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-bold text-slate-900 truncate">{d.name}</p>
+                          {d.phone && (
+                            <p className="text-[10px] text-slate-400 truncate">{d.phone}</p>
+                          )}
+                        </div>
+                        <div className="text-right shrink-0">
+                          {d.totalDebt > 0 ? (
+                            <span className="text-[10px] font-extrabold text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded">
+                              Sisa: Rp {d.totalDebt.toLocaleString('id-ID')}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-semibold text-emerald-600">
+                              Lunas
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {matchedExistingDebtor && (
+                <div className="bg-white/90 border border-amber-300 px-2.5 py-1.5 rounded-lg text-[10px] text-amber-900 flex items-center justify-between gap-2">
+                  <span>
+                    Terhubung ke akun <strong>{matchedExistingDebtor.name}</strong>
+                  </span>
+                  <span className="font-extrabold text-amber-700 shrink-0">
+                    Hutang lama: Rp {matchedExistingDebtor.totalDebt.toLocaleString('id-ID')}
+                  </span>
+                </div>
+              )}
+
               <input
                 type="text"
                 value={customerPhone}
@@ -1408,20 +1628,32 @@ export default function POSPage() {
                 <span>Rp {completedTx.total.toLocaleString('id-ID')}</span>
               </div>
               <div className="flex justify-between text-[10px] font-bold text-slate-700 mt-1">
-                <span>STATUS:</span>
+                <span>STATUS ({completedTx.payment_method}):</span>
                 <span>{completedTx.payment_status}</span>
               </div>
-              {completedTx.payment_method === 'CASH' && (
+              {completedTx.payment_method !== 'PIUTANG' && (
                 <>
                   <div className="flex justify-between text-[10px] text-slate-600">
-                    <span>Bayar (Tunai)</span>
+                    <span>Dibayar ({completedTx.payment_method})</span>
                     <span>Rp {completedTx.cash_given.toLocaleString('id-ID')}</span>
                   </div>
-                  <div className="flex justify-between text-[10px] text-slate-600 font-bold">
-                    <span>Kembali</span>
-                    <span>Rp {completedTx.change_amount.toLocaleString('id-ID')}</span>
-                  </div>
+                  {completedTx.change_amount > 0 && (
+                    <div className="flex justify-between text-[10px] text-slate-800 font-bold">
+                      <span>
+                        Kembali ({completedTx.change_method === 'transfer' ? 'Transfer' : 'Tunai'})
+                      </span>
+                      <span>Rp {completedTx.change_amount.toLocaleString('id-ID')}</span>
+                    </div>
+                  )}
                 </>
+              )}
+              {completedTx.payment_method === 'PIUTANG' && completedTx.previous_debt > 0 && (
+                <div className="flex justify-between text-[10px] text-slate-700 font-bold pt-1">
+                  <span>Total Akumulasi Bon:</span>
+                  <span>
+                    Rp {(completedTx.previous_debt + completedTx.total).toLocaleString('id-ID')}
+                  </span>
+                </div>
               )}
               <div className="border-b border-dashed border-slate-400 my-2" />
               <div className="text-center text-[10px] text-slate-500 mt-2">

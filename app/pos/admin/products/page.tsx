@@ -18,6 +18,7 @@ import {
   FileSpreadsheet,
   Upload,
   Download,
+  Scale,
 } from 'lucide-react'
 
 interface ProductMaster {
@@ -36,6 +37,18 @@ interface Outlet {
   name: string
 }
 
+export interface RetailVariant {
+  label: string
+  qty: number
+  price: number
+}
+
+interface RetailVariantDraft {
+  label: string
+  qty: string
+  price: string
+}
+
 const CATEGORIES = [
   'Cat & Coating',
   'Perlengkapan & Alat Cat',
@@ -47,8 +60,8 @@ const CATEGORIES = [
 
 const UNITS = [
   { value: 'pcs', label: 'Pcs / Buah' },
-  { value: 'kg', label: 'Kilogram (kg)' },
-  { value: 'liter', label: 'Liter (L)' },
+  { value: 'kg', label: 'Kilogram (kg) — 1 Stok = 1 kg (Bisa Ecer)' },
+  { value: 'liter', label: 'Liter (L) — 1 Stok = 1 L / 1000 ml (Bisa Ecer)' },
   { value: 'gram', label: 'Gram (gr)' },
   { value: 'ml', label: 'Mililiter (ml)' },
   { value: 'meter', label: 'Meter (m)' },
@@ -59,6 +72,64 @@ const UNITS = [
   { value: 'botol', label: 'Botol' },
   { value: 'roll', label: 'Roll' },
 ]
+
+// Helper konversi takaran terhadap 1 unit stok induk (1 stok liter = 1000ml, 1 stok kg = 1000gr)
+function inferQtyFromLabel(rawLabel: string, unit: string): string {
+  const clean = rawLabel.trim().toLowerCase()
+  if (!clean) return ''
+
+  const normUnit = unit.toLowerCase()
+
+  // 1. Cek format pecahan seperti "1/8", "1/4", "1/2"
+  const fractionMatch = clean.match(/^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/)
+  if (fractionMatch) {
+    const num = parseFloat(fractionMatch[1])
+    const den = parseFloat(fractionMatch[2])
+    if (den > 0) {
+      return String(Number((num / den).toFixed(4)))
+    }
+  }
+
+  // 2. Cek angka + satuan di label
+  const numMatch = clean.match(/^(\d+(?:[.,]\d+)?)\s*(ml|l|liter|gr|gram|g|kg)?/)
+  if (numMatch) {
+    const val = parseFloat(numMatch[1].replace(',', '.'))
+    const suffix = numMatch[2] || ''
+
+    if (!Number.isNaN(val) && val > 0) {
+      // Untuk produk satuan liter: basis 1 stok = 1 liter (1000ml)
+      if (normUnit === 'liter') {
+        if (suffix === 'l' || suffix === 'liter') {
+          return String(Number(val.toFixed(4)))
+        }
+        // Misal "100ml", "250ml", "500ml", atau "250" -> 250 / 1000 = 0.25
+        return String(Number((val / 1000).toFixed(4)))
+      }
+
+      // Untuk produk satuan kg: basis 1 stok = 1kg (1000gr)
+      if (normUnit === 'kg') {
+        if (suffix === 'gr' || suffix === 'gram' || suffix === 'g') {
+          return String(Number((val / 1000).toFixed(4)))
+        }
+        return String(Number(val.toFixed(4)))
+      }
+
+      return String(Number(val.toFixed(4)))
+    }
+  }
+
+  return ''
+}
+
+function sanitizeVariants(drafts: RetailVariantDraft[] = []): RetailVariant[] {
+  return drafts
+    .map((v) => ({
+      label: v.label.trim(),
+      qty: Number(v.qty) || 0,
+      price: Math.max(0, Math.round(Number(v.price) || 0)),
+    }))
+    .filter((v) => v.label !== '' && v.qty > 0 && v.price > 0)
+}
 
 export default function MasterProductsPage() {
   const [products, setProducts] = useState<ProductMaster[]>([])
@@ -83,9 +154,10 @@ export default function MasterProductsPage() {
   const [costPrice, setCostPrice] = useState('')
   const [unit, setUnit] = useState('kaleng')
 
-  // State Stok Awal & Harga Khusus per Cabang
+  // State Stok Awal, Harga Khusus, & Varian Eceran (kg/liter) per Cabang
   const [initialStocks, setInitialStocks] = useState<Record<string, number>>({})
   const [initialOutletPrices, setInitialOutletPrices] = useState<Record<string, string>>({})
+  const [initialVariants, setInitialVariants] = useState<Record<string, RetailVariantDraft[]>>({})
   const [submitting, setSubmitting] = useState(false)
 
   // State Import Excel
@@ -103,6 +175,7 @@ export default function MasterProductsPage() {
   const [editUnit, setEditUnit] = useState('kaleng')
   const [editStocks, setEditStocks] = useState<Record<string, number>>({})
   const [editOutletPrices, setEditOutletPrices] = useState<Record<string, string>>({})
+  const [editVariants, setEditVariants] = useState<Record<string, RetailVariantDraft[]>>({})
   const [updating, setUpdating] = useState(false)
 
   // State Konfirmasi Hapus
@@ -149,7 +222,6 @@ export default function MasterProductsPage() {
       setLoading(true)
       const companyId = await getAdminCompanyId()
 
-      // Ambil daftar cabang HANYA milik perusahaan/toko admin yang sedang login
       const { data: outletsData, error: outletErr } = await supabase
         .from('outlets')
         .select('id, name')
@@ -159,7 +231,6 @@ export default function MasterProductsPage() {
       if (outletErr) throw outletErr
       setOutlets(outletsData || [])
 
-      // Ambil produk master HANYA milik perusahaan/toko admin yang sedang login
       const { data: productsData, error: prodErr } = await supabase
         .from('products')
         .select('*')
@@ -208,7 +279,51 @@ export default function MasterProductsPage() {
     }))
   }
 
-  // DOWNLOAD TEMPLATE EXCEL (HANYA CABANG MILIK TOKO INI)
+  // HELPER VARIANT ECERAN PER CABANG (KHUSUS KG & LITER)
+  const addVariantRow = (
+    setter: React.Dispatch<React.SetStateAction<Record<string, RetailVariantDraft[]>>>,
+    outletId: string
+  ) => {
+    setter((prev) => ({
+      ...prev,
+      [outletId]: [...(prev[outletId] || []), { label: '', qty: '', price: '' }],
+    }))
+  }
+
+  const updateVariantRow = (
+    setter: React.Dispatch<React.SetStateAction<Record<string, RetailVariantDraft[]>>>,
+    outletId: string,
+    index: number,
+    field: keyof RetailVariantDraft,
+    value: string,
+    activeUnit: string
+  ) => {
+    setter((prev) => {
+      const list = [...(prev[outletId] || [])]
+      const current = { ...list[index], [field]: value }
+      if (field === 'label') {
+        const inferred = inferQtyFromLabel(value, activeUnit)
+        if (inferred) {
+          current.qty = inferred
+        }
+      }
+      list[index] = current
+      return { ...prev, [outletId]: list }
+    })
+  }
+
+  const removeVariantRow = (
+    setter: React.Dispatch<React.SetStateAction<Record<string, RetailVariantDraft[]>>>,
+    outletId: string,
+    index: number
+  ) => {
+    setter((prev) => ({
+      ...prev,
+      [outletId]: (prev[outletId] || []).filter((_, idx) => idx !== index),
+    }))
+  }
+
+  // DOWNLOAD TEMPLATE EXCEL
   const handleDownloadTemplate = () => {
     const sampleRow: Record<string, any> = {
       SKU: 'CAT-OPL-KG',
@@ -230,7 +345,7 @@ export default function MasterProductsPage() {
     XLSX.writeFile(workbook, 'Template_Import_Katalog_MatrixPaint.xlsx')
   }
 
-  // EXPORT KATALOG SAAT INI KE EXCEL (TERISOLASI PER COMPANY_ID)
+  // EXPORT KATALOG KE EXCEL
   const handleExportExcel = async () => {
     try {
       const outletIds = outlets.map((o) => o.id)
@@ -283,7 +398,7 @@ export default function MasterProductsPage() {
     }
   }
 
-  // IMPORT KATALOG DARI FILE EXCEL
+  // IMPORT KATALOG DARI EXCEL
   const handleImportExcel = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
@@ -315,7 +430,6 @@ export default function MasterProductsPage() {
         const rawPrice = Number(row.Harga_Jual_Default ?? row.Harga_Jual ?? row.price ?? 0) || 0
         const rawCost = Number(row.HPP_Modal ?? row.HPP ?? row.cost_price ?? 0) || 0
 
-        // Cek apakah SKU sudah ada di perusahaan ini
         const { data: existingProd } = await supabase
           .from('products')
           .select('id')
@@ -359,7 +473,6 @@ export default function MasterProductsPage() {
           productId = insertedProd.id
         }
 
-        // Update stok & harga per cabang milik toko ini
         for (const outlet of outlets) {
           const stockColKey = Object.keys(row).find(
             (k) => k.toLowerCase() === `stok_${outlet.name.toLowerCase()}`
@@ -427,6 +540,7 @@ export default function MasterProductsPage() {
 
     try {
       const companyId = await getAdminCompanyId()
+      const supportsFraction = ['kg', 'liter'].includes(unit.toLowerCase())
 
       const { data: newProd, error: prodError } = await supabase
         .from('products')
@@ -447,18 +561,21 @@ export default function MasterProductsPage() {
 
       if (prodError) throw prodError
 
-      // Bulk insert stok awal & harga khusus cabang
       if (newProd && outlets.length > 0) {
         const stockRows = outlets.map((outlet) => {
           const customPriceStr = initialOutletPrices[outlet.id]
           const customPriceVal =
             customPriceStr && Number(customPriceStr) > 0 ? Number(customPriceStr) : null
+          const cleanVariants = supportsFraction
+            ? sanitizeVariants(initialVariants[outlet.id])
+            : []
 
           return {
             outlet_id: outlet.id,
             product_id: newProd.id,
             stock: initialStocks[outlet.id] || 0,
             selling_price: customPriceVal,
+            retail_variants: cleanVariants,
             min_stock: 3,
           }
         })
@@ -477,6 +594,7 @@ export default function MasterProductsPage() {
       setUnit('kaleng')
       setInitialStocks({})
       setInitialOutletPrices({})
+      setInitialVariants({})
       fetchMasterData()
     } catch (err: any) {
       showFeedback('error', `Gagal menambah produk: ${err.message || 'Terjadi kesalahan'}`)
@@ -501,22 +619,31 @@ export default function MasterProductsPage() {
       outletIds.length > 0
         ? await supabase
             .from('outlet_stocks')
-            .select('outlet_id, stock, selling_price')
+            .select('outlet_id, stock, selling_price, retail_variants')
             .eq('product_id', prod.id)
             .in('outlet_id', outletIds)
         : { data: [] }
 
     const stockMap: Record<string, number> = {}
     const priceMap: Record<string, string> = {}
+    const variantMap: Record<string, RetailVariantDraft[]> = {}
+
     if (stockData) {
       stockData.forEach((s: any) => {
         stockMap[s.outlet_id] = Number(s.stock || 0)
         priceMap[s.outlet_id] =
           s.selling_price !== null && s.selling_price !== undefined ? String(s.selling_price) : ''
+        const rawVars = Array.isArray(s.retail_variants) ? s.retail_variants : []
+        variantMap[s.outlet_id] = rawVars.map((v: any) => ({
+          label: String(v.label || ''),
+          qty: String(v.qty ?? ''),
+          price: String(v.price ?? ''),
+        }))
       })
     }
     setEditStocks(stockMap)
     setEditOutletPrices(priceMap)
+    setEditVariants(variantMap)
   }
 
   // 3. SIMPAN UPDATE PRODUK
@@ -526,6 +653,7 @@ export default function MasterProductsPage() {
 
     try {
       setUpdating(true)
+      const supportsFraction = ['kg', 'liter'].includes(editUnit.toLowerCase())
 
       const { error: updateError } = await supabase
         .from('products')
@@ -547,6 +675,7 @@ export default function MasterProductsPage() {
         const customPriceStr = editOutletPrices[outlet.id]
         const customPriceVal =
           customPriceStr && Number(customPriceStr) > 0 ? Number(customPriceStr) : null
+        const cleanVariants = supportsFraction ? sanitizeVariants(editVariants[outlet.id]) : []
 
         const { data: existingStock } = await supabase
           .from('outlet_stocks')
@@ -558,7 +687,11 @@ export default function MasterProductsPage() {
         if (existingStock) {
           await supabase
             .from('outlet_stocks')
-            .update({ stock: newStockQty, selling_price: customPriceVal })
+            .update({
+              stock: newStockQty,
+              selling_price: customPriceVal,
+              retail_variants: cleanVariants,
+            })
             .eq('id', existingStock.id)
         } else {
           await supabase.from('outlet_stocks').insert([
@@ -567,13 +700,14 @@ export default function MasterProductsPage() {
               product_id: editingProduct.id,
               stock: newStockQty,
               selling_price: customPriceVal,
+              retail_variants: cleanVariants,
               min_stock: 3,
             },
           ])
         }
       }
 
-      showFeedback('success', `Data produk "${editName.trim()}" & harga/stok cabang diperbarui!`)
+      showFeedback('success', `Data produk "${editName.trim()}" & harga/varian cabang diperbarui!`)
       setEditingProduct(null)
       fetchMasterData()
     } catch (err: any) {
@@ -624,6 +758,16 @@ export default function MasterProductsPage() {
     return matchesCat && matchesQuery
   })
 
+  const isAddFractionUnit = ['kg', 'liter'].includes(unit.toLowerCase())
+  const isEditFractionUnit = ['kg', 'liter'].includes(editUnit.toLowerCase())
+
+  const getStockLabel = (u: string) => {
+    const norm = u.toLowerCase()
+    if (norm === 'liter') return 'Stok (1 = 1L / 1000ml)'
+    if (norm === 'kg') return 'Stok (1 = 1kg)'
+    return `Stok (${u})`
+  }
+
   return (
     <div className="p-3 min-[375px]:p-4 sm:p-6 lg:p-8 pb-24 md:pb-8 max-w-7xl mx-auto space-y-5 sm:space-y-7">
       {/* HEADER + EXCEL IMPORT/EXPORT ACTIONS */}
@@ -634,7 +778,7 @@ export default function MasterProductsPage() {
             <span>Katalog Produk Master & Alokasi Stok</span>
           </h1>
           <p className="text-[11px] sm:text-xs text-slate-500 mt-1">
-            Kelola katalog terpusat, satuan kiloan/literan, harga khusus tiap cabang, dan import/export Excel.
+            Kelola katalog terpusat, satuan kiloan/liter eceran bebas per cabang (1 stok = 1 liter / 1 kg), harga khusus cabang, dan import/export Excel.
           </p>
         </div>
 
@@ -772,13 +916,13 @@ export default function MasterProductsPage() {
 
           <div>
             <label className="block text-xs font-semibold text-slate-600 mb-1">
-              Harga Jual Default (Rp) *
+              Harga Jual Default (per 1 {unit}) *
             </label>
             <input
               type="number"
               min="0"
               required
-              placeholder="25000"
+              placeholder="100000"
               value={price}
               onChange={(e) => setPrice(e.target.value)}
               className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
@@ -793,7 +937,7 @@ export default function MasterProductsPage() {
               type="number"
               min="0"
               required
-              placeholder="18000"
+              placeholder="85000"
               value={costPrice}
               onChange={(e) => setCostPrice(e.target.value)}
               className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
@@ -818,55 +962,161 @@ export default function MasterProductsPage() {
           </div>
         </div>
 
-        {/* Input Alokasi Stok Awal & Harga Khusus Per Cabang */}
+        {/* Input Alokasi Stok Awal, Harga Khusus & Varian Pecahan Per Cabang */}
         {outlets.length > 0 && (
           <div className="bg-slate-50 border border-slate-200/70 p-3.5 sm:p-4 rounded-xl space-y-3">
             <div>
               <p className="text-xs font-bold text-slate-700">
-                Alokasi Stok Awal & Harga Khusus per Cabang:
+                Alokasi Stok Awal, Harga Cabang & Takaran Eceran:
               </p>
               <p className="text-[11px] text-slate-400 mt-0.5">
-                Kosongkan kolom harga cabang jika ingin mengikuti Harga Jual Default di atas.
+                {isAddFractionUnit
+                  ? unit === 'liter'
+                    ? 'Satuan LITER aktif (1 Stok = 1 Liter / 1000ml): ketik varian misal 100ml (potong 0.1 stok), 250ml (potong 0.25 stok), 500ml (potong 0.5 stok).'
+                    : 'Satuan KG aktif (1 Stok = 1kg): ketik varian misal 1/8 (potong 0.125 stok), 1/4 (potong 0.25 stok), 1/2 (potong 0.5 stok).'
+                  : 'Kosongkan kolom harga cabang jika ingin mengikuti Harga Jual Default di atas.'}
               </p>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              {outlets.map((outlet) => (
-                <div
-                  key={outlet.id}
-                  className="bg-white border border-slate-200/80 p-3 rounded-xl space-y-2"
-                >
-                  <p className="text-xs font-bold text-slate-800 truncate">{outlet.name}</p>
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="block text-[10px] font-medium text-slate-500 mb-1">
-                        Stok Awal ({unit})
-                      </label>
-                      <input
-                        type="number"
-                        step="any"
-                        min="0"
-                        placeholder="0"
-                        value={initialStocks[outlet.id] || ''}
-                        onChange={(e) => handleStockChange(outlet.id, e.target.value)}
-                        className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
-                      />
+              {outlets.map((outlet) => {
+                const branchVariants = initialVariants[outlet.id] || []
+                return (
+                  <div
+                    key={outlet.id}
+                    className="bg-white border border-slate-200/80 p-3 rounded-xl space-y-2.5"
+                  >
+                    <p className="text-xs font-bold text-slate-800 truncate">{outlet.name}</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-medium text-slate-500 mb-1">
+                          {getStockLabel(unit)}
+                        </label>
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          placeholder="0"
+                          value={initialStocks[outlet.id] || ''}
+                          onChange={(e) => handleStockChange(outlet.id, e.target.value)}
+                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-medium text-slate-500 mb-1">
+                          Harga/{unit}
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          placeholder="Ikut default"
+                          value={initialOutletPrices[outlet.id] || ''}
+                          onChange={(e) => handleOutletPriceChange(outlet.id, e.target.value)}
+                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                        />
+                      </div>
                     </div>
-                    <div>
-                      <label className="block text-[10px] font-medium text-slate-500 mb-1">
-                        Harga Cabang (Rp)
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        placeholder="Ikut default"
-                        value={initialOutletPrices[outlet.id] || ''}
-                        onChange={(e) => handleOutletPriceChange(outlet.id, e.target.value)}
-                        className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
-                      />
-                    </div>
+
+                    {/* KHUSUS SATUAN KG & LITER: INPUT VARIAN TAKARAN BEBAS */}
+                    {isAddFractionUnit && (
+                      <div className="pt-2 border-t border-slate-100 space-y-2">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[10px] font-bold text-indigo-700 flex items-center gap-1">
+                            <Scale className="w-3 h-3" />
+                            <span>Varian Eceran ({unit})</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => addVariantRow(setInitialVariants, outlet.id)}
+                            className="text-[10px] font-bold text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 px-2 py-0.5 rounded-md transition"
+                          >
+                            + Tambah Varian
+                          </button>
+                        </div>
+
+                        {branchVariants.length === 0 ? (
+                          <p className="text-[10px] text-slate-400 italic">
+                            Belum ada varian (klik + Tambah Varian)
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            <div className="grid grid-cols-12 gap-1 text-[9px] font-semibold text-slate-400 px-0.5">
+                              <span className="col-span-4">Label</span>
+                              <span className="col-span-3">Potong Stok</span>
+                              <span className="col-span-4">Harga (Rp)</span>
+                              <span className="col-span-1"></span>
+                            </div>
+                            {branchVariants.map((variant, idx) => (
+                              <div key={idx} className="grid grid-cols-12 gap-1 items-center">
+                                <input
+                                  type="text"
+                                  placeholder={unit === 'kg' ? '1/8' : '100ml'}
+                                  value={variant.label}
+                                  onChange={(e) =>
+                                    updateVariantRow(
+                                      setInitialVariants,
+                                      outlet.id,
+                                      idx,
+                                      'label',
+                                      e.target.value,
+                                      unit
+                                    )
+                                  }
+                                  className="col-span-4 px-1.5 py-1 border border-slate-200 rounded text-[11px] bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
+                                />
+                                <input
+                                  type="number"
+                                  step="any"
+                                  min="0"
+                                  placeholder={unit === 'kg' ? '0.125' : '0.1'}
+                                  value={variant.qty}
+                                  onChange={(e) =>
+                                    updateVariantRow(
+                                      setInitialVariants,
+                                      outlet.id,
+                                      idx,
+                                      'qty',
+                                      e.target.value,
+                                      unit
+                                    )
+                                  }
+                                  className="col-span-3 px-1.5 py-1 border border-slate-200 rounded text-[11px] bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
+                                />
+                                <input
+                                  type="number"
+                                  min="0"
+                                  placeholder="20000"
+                                  value={variant.price}
+                                  onChange={(e) =>
+                                    updateVariantRow(
+                                      setInitialVariants,
+                                      outlet.id,
+                                      idx,
+                                      'price',
+                                      e.target.value,
+                                      unit
+                                    )
+                                  }
+                                  className="col-span-4 px-1.5 py-1 border border-slate-200 rounded text-[11px] bg-slate-50 text-slate-800 font-semibold focus:outline-none focus:bg-white focus:border-blue-500"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    removeVariantRow(setInitialVariants, outlet.id, idx)
+                                  }
+                                  className="col-span-1 text-slate-400 hover:text-rose-600 flex justify-center"
+                                  title="Hapus varian"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           </div>
         )}
@@ -1076,10 +1326,10 @@ export default function MasterProductsPage() {
       {/* MODAL EDIT PRODUK */}
       {editingProduct && (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 min-[375px]:p-4 z-50">
-          <div className="bg-white rounded-2xl p-4 min-[375px]:p-5 sm:p-6 max-w-2xl w-full space-y-4 shadow-xl max-h-[90dvh] overflow-y-auto border border-slate-200">
+          <div className="bg-white rounded-2xl p-4 min-[375px]:p-5 sm:p-6 max-w-4xl w-full space-y-4 shadow-xl max-h-[92dvh] overflow-y-auto border border-slate-200">
             <div className="flex justify-between items-center border-b border-slate-100 pb-3">
               <h3 className="text-sm font-bold text-slate-900">
-                Edit Master Produk, Harga & Stok Cabang
+                Edit Master Produk, Harga & Varian Eceran Cabang
               </h3>
               <button
                 onClick={() => setEditingProduct(null)}
@@ -1091,7 +1341,7 @@ export default function MasterProductsPage() {
             </div>
 
             <form onSubmit={handleUpdateProduct} className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
                     Kode SKU *
@@ -1166,7 +1416,7 @@ export default function MasterProductsPage() {
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
-                    Harga Jual Default (Rp) *
+                    Harga Jual Default (per 1 {editUnit}) *
                   </label>
                   <input
                     type="number"
@@ -1178,7 +1428,7 @@ export default function MasterProductsPage() {
                   />
                 </div>
 
-                <div className="sm:col-span-2">
+                <div className="sm:col-span-2 lg:col-span-3">
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
                     Harga Pokok / HPP Baru (Rp) *
                   </label>
@@ -1193,56 +1443,162 @@ export default function MasterProductsPage() {
                 </div>
               </div>
 
-              {/* Edit Stok & Harga Khusus per cabang */}
+              {/* Edit Stok, Harga Khusus & Varian Pecahan per Cabang */}
               {outlets.length > 0 && (
                 <div className="bg-slate-50 border border-slate-200/70 p-3.5 sm:p-4 rounded-xl space-y-3">
                   <div>
                     <p className="text-xs font-bold text-slate-700">
-                      Penyesuaian Stok & Harga Jual per Cabang:
+                      Penyesuaian Stok, Harga Jual & Varian Eceran per Cabang:
                     </p>
                     <p className="text-[11px] text-slate-400 mt-0.5">
-                      Kosongkan harga cabang jika ingin mengikuti Harga Jual Default.
+                      {isEditFractionUnit
+                        ? editUnit === 'liter'
+                          ? 'Satuan LITER aktif (1 Stok = 1 Liter / 1000ml): 100ml potong 0.1 stok, 250ml potong 0.25 stok, 500ml potong 0.5 stok.'
+                          : 'Satuan KG aktif (1 Stok = 1kg): 1/8 potong 0.125 stok, 1/4 potong 0.25 stok, 1/2 potong 0.5 stok.'
+                        : 'Kosongkan harga cabang jika ingin mengikuti Harga Jual Default.'}
                     </p>
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                    {outlets.map((outlet) => (
-                      <div
-                        key={outlet.id}
-                        className="bg-white border border-slate-200/80 p-3 rounded-xl space-y-2"
-                      >
-                        <p className="text-xs font-bold text-slate-800 truncate">{outlet.name}</p>
-                        <div className="grid grid-cols-2 gap-2">
-                          <div>
-                            <label className="block text-[10px] font-medium text-slate-500 mb-1">
-                              Stok ({editUnit})
-                            </label>
-                            <input
-                              type="number"
-                              step="any"
-                              min="0"
-                              value={editStocks[outlet.id] ?? 0}
-                              onChange={(e) => handleEditStockChange(outlet.id, e.target.value)}
-                              className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
-                            />
+                    {outlets.map((outlet) => {
+                      const branchVariants = editVariants[outlet.id] || []
+                      return (
+                        <div
+                          key={outlet.id}
+                          className="bg-white border border-slate-200/80 p-3 rounded-xl space-y-2.5"
+                        >
+                          <p className="text-xs font-bold text-slate-800 truncate">{outlet.name}</p>
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[10px] font-medium text-slate-500 mb-1">
+                                {getStockLabel(editUnit)}
+                              </label>
+                              <input
+                                type="number"
+                                step="any"
+                                min="0"
+                                value={editStocks[outlet.id] ?? 0}
+                                onChange={(e) => handleEditStockChange(outlet.id, e.target.value)}
+                                className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-medium text-slate-500 mb-1">
+                                Harga/{editUnit}
+                              </label>
+                              <input
+                                type="number"
+                                min="0"
+                                placeholder="Default"
+                                value={editOutletPrices[outlet.id] ?? ''}
+                                onChange={(e) =>
+                                  handleEditOutletPriceChange(outlet.id, e.target.value)
+                                }
+                                className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                              />
+                            </div>
                           </div>
-                          <div>
-                            <label className="block text-[10px] font-medium text-slate-500 mb-1">
-                              Harga Cabang
-                            </label>
-                            <input
-                              type="number"
-                              min="0"
-                              placeholder="Default"
-                              value={editOutletPrices[outlet.id] ?? ''}
-                              onChange={(e) =>
-                                handleEditOutletPriceChange(outlet.id, e.target.value)
-                              }
-                              className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
-                            />
-                          </div>
+
+                          {/* KHUSUS SATUAN KG & LITER: INPUT VARIAN TAKARAN BEBAS */}
+                          {isEditFractionUnit && (
+                            <div className="pt-2 border-t border-slate-100 space-y-2">
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-[10px] font-bold text-indigo-700 flex items-center gap-1">
+                                  <Scale className="w-3 h-3" />
+                                  <span>Varian Eceran ({editUnit})</span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => addVariantRow(setEditVariants, outlet.id)}
+                                  className="text-[10px] font-bold text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 px-2 py-0.5 rounded-md transition"
+                                >
+                                  + Tambah Varian
+                                </button>
+                              </div>
+
+                              {branchVariants.length === 0 ? (
+                                <p className="text-[10px] text-slate-400 italic">
+                                  Belum ada varian (klik + Tambah Varian)
+                                </p>
+                              ) : (
+                                <div className="space-y-1.5">
+                                  <div className="grid grid-cols-12 gap-1 text-[9px] font-semibold text-slate-400 px-0.5">
+                                    <span className="col-span-4">Label</span>
+                                    <span className="col-span-3">Potong Stok</span>
+                                    <span className="col-span-4">Harga (Rp)</span>
+                                    <span className="col-span-1"></span>
+                                  </div>
+                                  {branchVariants.map((variant, idx) => (
+                                    <div key={idx} className="grid grid-cols-12 gap-1 items-center">
+                                      <input
+                                        type="text"
+                                        placeholder={editUnit === 'kg' ? '1/8' : '100ml'}
+                                        value={variant.label}
+                                        onChange={(e) =>
+                                          updateVariantRow(
+                                            setEditVariants,
+                                            outlet.id,
+                                            idx,
+                                            'label',
+                                            e.target.value,
+                                            editUnit
+                                          )
+                                        }
+                                        className="col-span-4 px-1.5 py-1 border border-slate-200 rounded text-[11px] bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
+                                      />
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        min="0"
+                                        placeholder={editUnit === 'kg' ? '0.125' : '0.1'}
+                                        value={variant.qty}
+                                        onChange={(e) =>
+                                          updateVariantRow(
+                                            setEditVariants,
+                                            outlet.id,
+                                            idx,
+                                            'qty',
+                                            e.target.value,
+                                            editUnit
+                                          )
+                                        }
+                                        className="col-span-3 px-1.5 py-1 border border-slate-200 rounded text-[11px] bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
+                                      />
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        placeholder="20000"
+                                        value={variant.price}
+                                        onChange={(e) =>
+                                          updateVariantRow(
+                                            setEditVariants,
+                                            outlet.id,
+                                            idx,
+                                            'price',
+                                            e.target.value,
+                                            editUnit
+                                          )
+                                        }
+                                        className="col-span-4 px-1.5 py-1 border border-slate-200 rounded text-[11px] bg-slate-50 text-slate-800 font-semibold focus:outline-none focus:bg-white focus:border-blue-500"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          removeVariantRow(setEditVariants, outlet.id, idx)
+                                        }
+                                        className="col-span-1 text-slate-400 hover:text-rose-600 flex justify-center"
+                                        title="Hapus varian"
+                                      >
+                                        <X className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
-                      </div>
-                    ))}
+                      )
+                    })}
                   </div>
                 </div>
               )}

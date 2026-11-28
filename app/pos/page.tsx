@@ -23,8 +23,6 @@ import {
   FileText,
   Package,
   Fuel,
-  PackageOpen,
-  ArrowRight,
   Tag,
   Clock,
   History,
@@ -32,6 +30,12 @@ import {
   Lock,
   ArrowLeftRight,
 } from 'lucide-react'
+
+interface RetailVariant {
+  label: string
+  qty: number
+  price: number
+}
 
 interface ProductItem {
   id: string
@@ -42,10 +46,13 @@ interface ProductItem {
   price: number
   stock: number
   unit: string
+  retail_variants?: RetailVariant[]
 }
 
 interface CartItem extends ProductItem {
   qty: number
+  selectedVariantLabel?: string | null
+  lineSubtotal: number
 }
 
 interface ActiveShift {
@@ -98,14 +105,6 @@ export default function POSPage() {
   const [expenseDescription, setExpenseDescription] = useState('')
   const [expenseAmount, setExpenseAmount] = useState('')
   const [savingExpense, setSavingExpense] = useState(false)
-
-  // State Modal Bongkar Kemasan (Konversi Kaleng/Pail -> Kg/Liter Eceran)
-  const [isConvertModalOpen, setIsConvertModalOpen] = useState(false)
-  const [sourceProductId, setSourceProductId] = useState('')
-  const [targetProductId, setTargetProductId] = useState('')
-  const [convertQtySource, setConvertQtySource] = useState('1')
-  const [convertYieldPerUnit, setConvertYieldPerUnit] = useState('5')
-  const [convertingStock, setConvertingStock] = useState(false)
 
   // State Diskon Nominal Manual & Payment
   const [discountInput, setDiscountInput] = useState('')
@@ -213,13 +212,13 @@ export default function POSPage() {
         }
       }
 
-      // 2. Ambil daftar produk & stok cabang
+      // 2. Ambil daftar produk, stok cabang, harga khusus cabang, & varian eceran cabang (hanya untuk kg & liter)
       let formattedProducts: ProductItem[] = []
 
       if (currentOutletId) {
         const { data: stocksData, error: stockErr } = await supabase
           .from('outlet_stocks')
-          .select('stock, products(id, sku, name, brand, price, unit)')
+          .select('stock, selling_price, retail_variants, products(id, sku, name, brand, price, unit)')
           .eq('outlet_id', currentOutletId)
 
         if (stockErr) {
@@ -227,15 +226,37 @@ export default function POSPage() {
         } else if (stocksData && stocksData.length > 0) {
           formattedProducts = stocksData
             .filter((item: any) => item.products !== null)
-            .map((item: any) => ({
-              id: item.products.id,
-              sku: item.products.sku || '-',
-              name: item.products.name,
-              brand: item.products.brand || '-',
-              price: Number(item.products.price || 0),
-              stock: Number(item.stock || 0),
-              unit: item.products.unit || 'pcs',
-            }))
+            .map((item: any) => {
+              const unitStr = item.products.unit || 'pcs'
+              const supportsFraction = ['kg', 'liter'].includes(unitStr.toLowerCase())
+
+              const branchPrice =
+                item.selling_price !== null && item.selling_price !== undefined
+                  ? Number(item.selling_price)
+                  : Number(item.products.price || 0)
+
+              const variants: RetailVariant[] =
+                supportsFraction && Array.isArray(item.retail_variants)
+                  ? item.retail_variants
+                      .map((v: any) => ({
+                        label: String(v.label || ''),
+                        qty: Number(v.qty || 0),
+                        price: Number(v.price || 0),
+                      }))
+                      .filter((v: RetailVariant) => v.label && v.qty > 0 && v.price > 0)
+                  : []
+
+              return {
+                id: item.products.id,
+                sku: item.products.sku || '-',
+                name: item.products.name,
+                brand: item.products.brand || '-',
+                price: branchPrice,
+                stock: Number(item.stock || 0),
+                unit: unitStr,
+                retail_variants: variants,
+              }
+            })
         }
       }
 
@@ -254,6 +275,7 @@ export default function POSPage() {
             price: Number(p.price || 0),
             stock: 0,
             unit: p.unit || 'pcs',
+            retail_variants: [],
           }))
         }
       }
@@ -280,12 +302,14 @@ export default function POSPage() {
       showFeedback('error', `Stok "${product.name}" sedang habis (0 ${product.unit})!`)
       return
     }
-    const defaultStep = product.stock < 1 ? Number(product.stock.toFixed(3)) : 1
+
+    const supportsFraction = ['kg', 'liter'].includes(product.unit.toLowerCase())
+    const defaultStep = product.stock < 1 ? Number(product.stock.toFixed(4)) : 1
 
     setCart((prev) => {
       const exist = prev.find((item) => item.id === product.id)
       if (exist) {
-        const nextQty = Number((exist.qty + 1).toFixed(3))
+        const nextQty = Number((exist.qty + 1).toFixed(4))
         if (nextQty > product.stock) {
           showFeedback(
             'error',
@@ -293,10 +317,79 @@ export default function POSPage() {
           )
           return prev
         }
-        return prev.map((item) => (item.id === product.id ? { ...item, qty: nextQty } : item))
+        const matchedVar = supportsFraction
+          ? product.retail_variants?.find((v) => Math.abs(v.qty - nextQty) < 0.0001)
+          : undefined
+        return prev.map((item) =>
+          item.id === product.id
+            ? {
+                ...item,
+                qty: nextQty,
+                selectedVariantLabel: matchedVar ? matchedVar.label : null,
+                lineSubtotal: matchedVar
+                  ? matchedVar.price
+                  : Math.round(product.price * nextQty),
+              }
+            : item
+        )
       }
-      return [...prev, { ...product, qty: defaultStep }]
+
+      const matchedVar = supportsFraction
+        ? product.retail_variants?.find((v) => Math.abs(v.qty - defaultStep) < 0.0001)
+        : undefined
+
+      return [
+        ...prev,
+        {
+          ...product,
+          qty: defaultStep,
+          selectedVariantLabel: matchedVar ? matchedVar.label : null,
+          lineSubtotal: matchedVar ? matchedVar.price : Math.round(product.price * defaultStep),
+        },
+      ]
     })
+  }
+
+  // PILIH VARIAN PECAHAN ECERAN (KHUSUS KG & LITER) — KLIK LAGI UNTUK KEMBALI KE 1 UTUH
+  const applyRetailVariant = (id: string, variant: RetailVariant) => {
+    const targetProd = products.find((p) => p.id === id)
+    if (!targetProd) return
+
+    setCart((prev) =>
+      prev.map((item) => {
+        if (item.id !== id) return item
+
+        const isAlreadySelected =
+          item.selectedVariantLabel === variant.label ||
+          Math.abs(item.qty - variant.qty) < 0.0001
+
+        // Kalau varian yang sama diklik lagi, kembalikan ke 1 liter / 1 kg utuh
+        if (isAlreadySelected) {
+          const resetQty = targetProd.stock < 1 ? Number(targetProd.stock.toFixed(4)) : 1
+          return {
+            ...item,
+            qty: resetQty,
+            selectedVariantLabel: null,
+            lineSubtotal: Math.round(item.price * resetQty),
+          }
+        }
+
+        if (variant.qty > targetProd.stock) {
+          showFeedback(
+            'error',
+            `Stok "${targetProd.name}" tidak mencukupi untuk takaran ${variant.label} (tersisa ${targetProd.stock} ${targetProd.unit}).`
+          )
+          return item
+        }
+
+        return {
+          ...item,
+          qty: Number(variant.qty.toFixed(4)),
+          selectedVariantLabel: variant.label,
+          lineSubtotal: Math.round(variant.price),
+        }
+      })
+    )
   }
 
   const updateCartQty = (id: string, rawQty: number) => {
@@ -308,7 +401,7 @@ export default function POSPage() {
       })
       return
     }
-    const cleanQty = Number(rawQty.toFixed(3))
+    const cleanQty = Number(rawQty.toFixed(4))
     const targetProd = products.find((p) => p.id === id)
     if (targetProd && cleanQty > targetProd.stock) {
       showFeedback(
@@ -318,7 +411,19 @@ export default function POSPage() {
       return
     }
     setCart((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, qty: cleanQty } : item))
+      prev.map((item) => {
+        if (item.id !== id) return item
+        const supportsFraction = ['kg', 'liter'].includes(item.unit.toLowerCase())
+        const matchedVar = supportsFraction
+          ? item.retail_variants?.find((v) => Math.abs(v.qty - cleanQty) < 0.0001)
+          : undefined
+        return {
+          ...item,
+          qty: cleanQty,
+          selectedVariantLabel: matchedVar ? matchedVar.label : null,
+          lineSubtotal: matchedVar ? matchedVar.price : Math.round(item.price * cleanQty),
+        }
+      })
     )
   }
 
@@ -382,79 +487,8 @@ export default function POSPage() {
     }
   }
 
-  // KONVERSI / BONGKAR KEMASAN (MISAL 1 KALENG -> 5 KG / LITER ECERAN)
-  const handleConvertStock = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!cashierInfo) return
-
-    const sourceProd = products.find((p) => p.id === sourceProductId)
-    const targetProd = products.find((p) => p.id === targetProductId)
-    const qtyOpen = Number(convertQtySource) || 0
-    const yieldEach = Number(convertYieldPerUnit) || 0
-
-    if (!sourceProd || !targetProd) {
-      showFeedback('error', 'Pilih produk kemasan asal dan produk eceran tujuan.')
-      return
-    }
-    if (sourceProd.id === targetProd.id) {
-      showFeedback('error', 'Produk kemasan asal dan produk eceran tujuan tidak boleh sama.')
-      return
-    }
-    if (qtyOpen <= 0 || yieldEach <= 0) {
-      showFeedback('error', 'Jumlah kemasan dibuka dan isi per kemasan harus lebih dari 0.')
-      return
-    }
-    if (qtyOpen > sourceProd.stock) {
-      showFeedback(
-        'error',
-        `Stok "${sourceProd.name}" tidak cukup (tersisa ${sourceProd.stock} ${sourceProd.unit}).`
-      )
-      return
-    }
-
-    setConvertingStock(true)
-    try {
-      const addedEceran = Number((qtyOpen * yieldEach).toFixed(3))
-      const newSourceStock = Number((sourceProd.stock - qtyOpen).toFixed(3))
-      const newTargetStock = Number((targetProd.stock + addedEceran).toFixed(3))
-
-      const { error: errSource } = await supabase
-        .from('outlet_stocks')
-        .update({ stock: newSourceStock })
-        .eq('outlet_id', cashierInfo.outletId)
-        .eq('product_id', sourceProd.id)
-
-      if (errSource) throw errSource
-
-      const { error: errTarget } = await supabase
-        .from('outlet_stocks')
-        .update({ stock: newTargetStock })
-        .eq('outlet_id', cashierInfo.outletId)
-        .eq('product_id', targetProd.id)
-
-      if (errTarget) throw errTarget
-
-      showFeedback(
-        'success',
-        `Berhasil bongkar ${qtyOpen} ${sourceProd.unit} "${sourceProd.name}" menjadi +${addedEceran} ${targetProd.unit} "${targetProd.name}".`
-      )
-      setIsConvertModalOpen(false)
-      setSourceProductId('')
-      setTargetProductId('')
-      setConvertQtySource('1')
-      setConvertYieldPerUnit('5')
-      await initPOS()
-    } catch (err: any) {
-      showFeedback('error', `Gagal bongkar kemasan: ${err.message}`)
-    } finally {
-      setConvertingStock(false)
-    }
-  }
-
   // Perhitungan Subtotal, Diskon Nominal, dan Total Akhir
-  const subtotalAmount = Math.round(
-    cart.reduce((sum, item) => sum + item.price * item.qty, 0)
-  )
+  const subtotalAmount = Math.round(cart.reduce((sum, item) => sum + item.lineSubtotal, 0))
   const rawDiscount = Math.max(0, Math.round(Number(discountInput) || 0))
   const discountAmount = Math.min(rawDiscount, subtotalAmount)
   const totalAmount = Math.max(0, subtotalAmount - discountAmount)
@@ -470,7 +504,6 @@ export default function POSPage() {
       : Number(paidAmountInput) || 0
   const changePreview = effectivePaidValue - totalAmount
 
-  // Cocokkan nama pelanggan bon dengan daftar pelanggan piutang yang sudah ada
   const matchedExistingDebtor = existingDebtors.find(
     (d) => d.key === customerName.trim().toLowerCase()
   )
@@ -512,9 +545,9 @@ export default function POSPage() {
       const isUnpaid = paymentMethod === 'piutang'
       const finalPaid = isUnpaid ? 0 : effectivePaidValue
       const changeAmount = isUnpaid ? 0 : Math.max(0, finalPaid - totalAmount)
-      const finalChangeMethod = changeAmount > 0 ? changeMethod : paymentMethod === 'cash' ? 'cash' : 'transfer'
+      const finalChangeMethod =
+        changeAmount > 0 ? changeMethod : paymentMethod === 'cash' ? 'cash' : 'transfer'
 
-      // Gunakan penulisan nama kanonik jika pelanggan sudah pernah terdaftar di piutang
       const canonicalCustomerName = isUnpaid
         ? matchedExistingDebtor?.name || customerName.trim()
         : customerName.trim() || 'Pelanggan Umum'
@@ -551,13 +584,11 @@ export default function POSPage() {
         transaction_id: txData.id,
         product_id: item.id,
         qty: item.qty,
-        price: item.price,
-        subtotal: Math.round(item.price * item.qty),
+        price: item.qty > 0 ? Math.round(item.lineSubtotal / item.qty) : item.price,
+        subtotal: Math.round(item.lineSubtotal),
       }))
 
-      const { error: itemError } = await supabase
-        .from('transaction_items')
-        .insert(itemsPayload)
+      const { error: itemError } = await supabase.from('transaction_items').insert(itemsPayload)
 
       if (itemError) throw new Error(`Gagal simpan barang: ${itemError.message}`)
 
@@ -569,7 +600,7 @@ export default function POSPage() {
         })
 
         if (rpcError) {
-          const newStock = Math.max(0, Number((item.stock - item.qty).toFixed(3)))
+          const newStock = Math.max(0, Number((item.stock - item.qty).toFixed(4)))
           await supabase
             .from('outlet_stocks')
             .update({ stock: newStock })
@@ -618,9 +649,6 @@ export default function POSPage() {
       p.brand.toLowerCase().includes(searchQuery.toLowerCase())
   )
 
-  const selectedSourceProd = products.find((p) => p.id === sourceProductId)
-  const selectedTargetProd = products.find((p) => p.id === targetProductId)
-
   return (
     <div className="relative flex flex-col lg:flex-row h-dvh bg-slate-50 text-slate-900 overflow-hidden select-none">
       {/* ------------------------------------------------------------- */}
@@ -667,17 +695,6 @@ export default function POSPage() {
                 </>
               )}
             </Link>
-
-            <button
-              type="button"
-              onClick={() => setIsConvertModalOpen(true)}
-              disabled={!activeShift}
-              className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-800 border border-indigo-200 rounded-xl text-xs font-bold transition inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
-              title="Buka cat kaleng/pail menjadi stok kiloan/literan eceran"
-            >
-              <PackageOpen className="w-3.5 h-3.5 text-indigo-600" />
-              <span>Bongkar Kemasan</span>
-            </button>
 
             <button
               type="button"
@@ -815,6 +832,9 @@ export default function POSPage() {
           <div className="grid grid-cols-1 min-[360px]:grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5 sm:gap-3">
             {filteredProducts.map((p) => {
               const inCart = cart.find((item) => item.id === p.id)
+              const supportsFraction = ['kg', 'liter'].includes(p.unit.toLowerCase())
+              const hasVariants =
+                supportsFraction && p.retail_variants && p.retail_variants.length > 0
               return (
                 <div
                   key={p.id}
@@ -829,7 +849,7 @@ export default function POSPage() {
                 >
                   {inCart && (
                     <span className="absolute -top-2 -right-2 bg-blue-600 text-white text-[10px] font-black px-2 py-0.5 rounded-full shadow-sm">
-                      {inCart.qty} {p.unit}
+                      {inCart.selectedVariantLabel || `${inCart.qty} ${p.unit}`}
                     </span>
                   )}
 
@@ -845,6 +865,18 @@ export default function POSPage() {
                     <h3 className="text-xs font-bold text-slate-900 group-hover:text-blue-600 transition mt-2 line-clamp-2 leading-snug">
                       {p.name}
                     </h3>
+                    {hasVariants && (
+                      <div className="flex flex-wrap gap-1 mt-1.5">
+                        {p.retail_variants!.slice(0, 4).map((v, i) => (
+                          <span
+                            key={i}
+                            className="text-[9px] font-semibold bg-indigo-50 text-indigo-700 px-1.5 py-0.5 rounded border border-indigo-100"
+                          >
+                            {v.label}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div className="mt-3 pt-2 border-t border-slate-100 flex justify-between items-center gap-1">
@@ -951,7 +983,7 @@ export default function POSPage() {
             </div>
           </div>
 
-          {/* List Items (Mendukung Input Desimal kg / liter) */}
+          {/* List Items (Mendukung Varian Eceran Khusus kg/liter & Input Manual) */}
           <div className="space-y-2 mt-3 overflow-y-auto pr-1 flex-1 min-h-[80px]">
             {cart.length === 0 ? (
               <div className="text-center py-8 space-y-1">
@@ -962,70 +994,94 @@ export default function POSPage() {
                 </p>
               </div>
             ) : (
-              cart.map((item) => (
-                <div
-                  key={item.id}
-                  className="p-2.5 bg-slate-50 border border-slate-200/80 rounded-xl space-y-2 text-xs"
-                >
-                  <div className="flex justify-between items-start gap-2">
-                    <div className="min-w-0 flex-1">
-                      <p className="font-bold text-slate-900 truncate">{item.name}</p>
-                      <p className="text-slate-500 text-[10px]">
-                        Rp {item.price.toLocaleString('id-ID')} / {item.unit}
-                      </p>
-                    </div>
-                    <span className="font-extrabold text-blue-600 text-right shrink-0">
-                      Rp {Math.round(item.qty * item.price).toLocaleString('id-ID')}
-                    </span>
-                  </div>
+              cart.map((item) => {
+                const supportsFraction = ['kg', 'liter'].includes(item.unit.toLowerCase())
+                const customVariants = supportsFraction ? item.retail_variants || [] : []
+                const hasCustomVariants = customVariants.length > 0
 
-                  <div className="flex items-center justify-between gap-2">
-                    {['kg', 'liter', 'meter'].includes(item.unit.toLowerCase()) ? (
-                      <div className="flex items-center gap-1">
-                        {[0.25, 0.5, 1].map((preset) => (
-                          <button
-                            key={preset}
-                            type="button"
-                            onClick={() => updateCartQty(item.id, preset)}
-                            className="px-1.5 py-0.5 text-[10px] font-semibold bg-white border border-slate-200 rounded hover:border-blue-400 text-slate-600"
-                          >
-                            {preset}
-                          </button>
-                        ))}
+                return (
+                  <div
+                    key={item.id}
+                    className="p-2.5 bg-slate-50 border border-slate-200/80 rounded-xl space-y-2 text-xs"
+                  >
+                    <div className="flex justify-between items-start gap-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="font-bold text-slate-900 truncate">{item.name}</p>
+                        <p className="text-slate-500 text-[10px]">
+                          {item.selectedVariantLabel ? (
+                            <span className="font-semibold text-indigo-600">
+                              Paket {item.selectedVariantLabel} ({item.qty} {item.unit})
+                            </span>
+                          ) : (
+                            <span>
+                              Rp {item.price.toLocaleString('id-ID')} / {item.unit}
+                            </span>
+                          )}
+                        </p>
                       </div>
-                    ) : (
-                      <span className="text-[10px] text-slate-400 uppercase">{item.unit}</span>
-                    )}
+                      <span className="font-extrabold text-blue-600 text-right shrink-0">
+                        Rp {Math.round(item.lineSubtotal).toLocaleString('id-ID')}
+                      </span>
+                    </div>
 
-                    <div className="flex items-center bg-white border border-slate-200 rounded-lg overflow-hidden ml-auto">
-                      <button
-                        type="button"
-                        onClick={() => updateCartQty(item.id, Number((item.qty - 1).toFixed(3)))}
-                        className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition"
-                        aria-label="Kurangi"
-                      >
-                        <Minus className="w-3 h-3" />
-                      </button>
-                      <input
-                        type="number"
-                        step="any"
-                        min="0"
-                        value={item.qty}
-                        onChange={(e) => updateCartQty(item.id, parseFloat(e.target.value))}
-                        className="w-14 text-center text-xs font-bold text-slate-900 focus:outline-none bg-transparent"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => updateCartQty(item.id, Number((item.qty + 1).toFixed(3)))}
-                        className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition"
-                        aria-label="Tambah"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      {hasCustomVariants ? (
+                        <div className="flex items-center gap-1 flex-wrap">
+                          {customVariants.map((variant, idx) => {
+                            const isSelected =
+                              item.selectedVariantLabel === variant.label ||
+                              Math.abs(item.qty - variant.qty) < 0.0001
+                            return (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={() => applyRetailVariant(item.id, variant)}
+                                title={`Rp ${variant.price.toLocaleString('id-ID')}`}
+                                className={`px-2 py-0.5 text-[10px] font-bold rounded border transition ${
+                                  isSelected
+                                    ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
+                                    : 'bg-white border-slate-200 hover:border-blue-400 text-slate-700'
+                                }`}
+                              >
+                                {variant.label}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      ) : (
+                        <span className="text-[10px] text-slate-400 uppercase">{item.unit}</span>
+                      )}
+
+                      <div className="flex items-center bg-white border border-slate-200 rounded-lg overflow-hidden ml-auto">
+                        <button
+                          type="button"
+                          onClick={() => updateCartQty(item.id, Number((item.qty - 1).toFixed(4)))}
+                          className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition"
+                          aria-label="Kurangi"
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          value={item.qty}
+                          onChange={(e) => updateCartQty(item.id, parseFloat(e.target.value))}
+                          className="w-14 text-center text-xs font-bold text-slate-900 focus:outline-none bg-transparent"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => updateCartQty(item.id, Number((item.qty + 1).toFixed(4)))}
+                          className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition"
+                          aria-label="Tambah"
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))
+                )
+              })
             )}
           </div>
         </div>
@@ -1121,7 +1177,7 @@ export default function POSPage() {
             })}
           </div>
 
-          {/* Form Nominal Diterima + Kembalian Tunai / Transfer (Untuk Cash, QRIS, & Bank) */}
+          {/* Form Nominal Diterima + Kembalian Tunai / Transfer */}
           {paymentMethod !== 'piutang' && (
             <div className="space-y-2 bg-slate-50 border border-slate-200/80 p-2.5 rounded-xl">
               <div className="flex items-center justify-between gap-2">
@@ -1177,7 +1233,7 @@ export default function POSPage() {
                 </div>
               )}
 
-              {/* Opsi Kembalian Cash vs Kembalian Transfer saat ada uang lebih */}
+              {/* Opsi Kembalian Cash vs Kembalian Transfer */}
               {totalAmount > 0 && changePreview > 0 && (
                 <div className="pt-1.5 border-t border-slate-200/80 space-y-1.5">
                   <div className="flex items-center justify-between text-[10px]">
@@ -1230,7 +1286,7 @@ export default function POSPage() {
             </div>
           )}
 
-          {/* Form Bon / Piutang dengan Auto-Link Pelanggan yang Sudah Terdaftar */}
+          {/* Form Bon / Piutang */}
           {paymentMethod === 'piutang' && (
             <div className="space-y-2 bg-amber-50 p-2.5 rounded-xl border border-amber-200 relative">
               <p className="text-[10px] font-bold text-amber-800 uppercase flex items-center gap-1">
@@ -1253,7 +1309,6 @@ export default function POSPage() {
                   required
                 />
 
-                {/* Dropdown Pelanggan yang Sudah Pernah Ngebon */}
                 {showDebtorSuggestions && filteredDebtors.length > 0 && (
                   <div className="absolute left-0 right-0 bottom-full mb-1 bg-white border border-amber-200 rounded-xl shadow-xl max-h-40 overflow-y-auto z-30 divide-y divide-slate-100">
                     <div className="px-2.5 py-1 bg-amber-50/80 text-[9px] font-bold text-amber-800 uppercase">
@@ -1339,147 +1394,6 @@ export default function POSPage() {
           </button>
         </div>
       </div>
-
-      {/* ------------------------------------------------------------- */}
-      {/* MODAL BONGKAR KEMASAN (KALENG / PAIL -> KG / LITER ECERAN)    */}
-      {/* ------------------------------------------------------------- */}
-      {isConvertModalOpen && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 min-[375px]:p-4 z-50">
-          <div className="bg-white border border-slate-200 rounded-2xl p-4 min-[375px]:p-5 max-w-md w-full space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                <PackageOpen className="w-4 h-4 text-indigo-600" />
-                <span>Bongkar Kemasan ke Stok Eceran</span>
-              </h3>
-              <button
-                type="button"
-                onClick={() => setIsConvertModalOpen(false)}
-                className="text-slate-400 hover:text-slate-700 p-1 rounded-lg hover:bg-slate-100"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <p className="text-[11px] text-slate-500 leading-relaxed bg-indigo-50/70 border border-indigo-100 p-2.5 rounded-xl">
-              Gunakan fitur ini saat membuka cat kaleng / galon / pail untuk dijual eceran kiloan
-              atau literan. Stok kaleng otomatis berkurang dan stok eceran bertambah.
-            </p>
-
-            <form onSubmit={handleConvertStock} className="space-y-3.5">
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">
-                  1. Produk Kemasan Utuh yang Dibuka *
-                </label>
-                <select
-                  required
-                  value={sourceProductId}
-                  onChange={(e) => setSourceProductId(e.target.value)}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-indigo-500"
-                >
-                  <option value="">-- Pilih Kemasan Asal (Kaleng / Galon / Pail) --</option>
-                  {products
-                    .filter((p) => p.stock > 0)
-                    .map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} (Sisa: {p.stock} {p.unit})
-                      </option>
-                    ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">
-                  2. Produk Eceran Tujuan (Kg / Liter) *
-                </label>
-                <select
-                  required
-                  value={targetProductId}
-                  onChange={(e) => setTargetProductId(e.target.value)}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-indigo-500"
-                >
-                  <option value="">-- Pilih Produk Eceran Tujuan --</option>
-                  {products
-                    .filter((p) => p.id !== sourceProductId)
-                    .map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} (Stok saat ini: {p.stock} {p.unit})
-                      </option>
-                    ))}
-                </select>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">
-                    Jumlah Dibuka ({selectedSourceProd?.unit || 'kemasan'}) *
-                  </label>
-                  <input
-                    type="number"
-                    step="any"
-                    min="0.1"
-                    required
-                    value={convertQtySource}
-                    onChange={(e) => setConvertQtySource(e.target.value)}
-                    className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">
-                    Isi per Kemasan ({selectedTargetProd?.unit || 'kg/L'}) *
-                  </label>
-                  <input
-                    type="number"
-                    step="any"
-                    min="0.1"
-                    required
-                    value={convertYieldPerUnit}
-                    onChange={(e) => setConvertYieldPerUnit(e.target.value)}
-                    className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-500"
-                  />
-                </div>
-              </div>
-
-              {selectedSourceProd && selectedTargetProd && (
-                <div className="bg-slate-50 border border-slate-200 p-3 rounded-xl flex items-center justify-between text-xs">
-                  <div>
-                    <p className="text-[10px] text-slate-400">Berkurang</p>
-                    <p className="font-bold text-rose-600">
-                      -{Number(convertQtySource) || 0} {selectedSourceProd.unit}
-                    </p>
-                  </div>
-                  <ArrowRight className="w-4 h-4 text-slate-400" />
-                  <div className="text-right">
-                    <p className="text-[10px] text-slate-400">Bertambah Eceran</p>
-                    <p className="font-bold text-emerald-600">
-                      +{((Number(convertQtySource) || 0) * (Number(convertYieldPerUnit) || 0)).toFixed(2)}{' '}
-                      {selectedTargetProd.unit}
-                    </p>
-                  </div>
-                </div>
-              )}
-
-              <div className="flex gap-2 pt-1">
-                <button
-                  type="submit"
-                  disabled={convertingStock}
-                  className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  {convertingStock && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <span>{convertingStock ? 'Memproses...' : 'Konversi Stok Sekarang'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsConvertModalOpen(false)}
-                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition cursor-pointer"
-                >
-                  Batal
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
 
       {/* ------------------------------------------------------------- */}
       {/* MODAL PENGELUARAN OPERASIONAL KASIR (BENSIN, PARKIR, DLL)     */}
@@ -1602,10 +1516,12 @@ export default function POSPage() {
                 {completedTx.items.map((item: any, idx: number) => (
                   <div key={idx} className="flex justify-between text-[11px] text-slate-800 gap-2">
                     <span className="break-words">
-                      {item.qty} {item.unit} {item.name}
+                      {item.selectedVariantLabel
+                        ? `${item.selectedVariantLabel} ${item.name}`
+                        : `${item.qty} ${item.unit} ${item.name}`}
                     </span>
                     <span className="font-bold shrink-0">
-                      Rp {Math.round(item.price * item.qty).toLocaleString('id-ID')}
+                      Rp {Math.round(item.lineSubtotal).toLocaleString('id-ID')}
                     </span>
                   </div>
                 ))}

@@ -18,6 +18,8 @@ import {
   CheckCircle2,
   AlertCircle,
   AlertTriangle,
+  Landmark,
+  Clock,
 } from 'lucide-react'
 
 interface Supplier {
@@ -28,6 +30,10 @@ interface Supplier {
   phone: string
   email: string
   address: string
+  payment_terms?: string
+  credit_days?: number
+  bank_info?: string
+  outstanding_debt?: number
 }
 
 export default function SuppliersPage() {
@@ -38,16 +44,13 @@ export default function SuppliersPage() {
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
 
-  // Banner Notifikasi Non-Blocking
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
     null
   )
 
-  // State Konfirmasi Hapus
   const [confirmDelete, setConfirmDelete] = useState<{ id: string; name: string } | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
 
-  // Form State
   const [formData, setFormData] = useState({
     code: '',
     name: '',
@@ -55,6 +58,9 @@ export default function SuppliersPage() {
     phone: '',
     email: '',
     address: '',
+    payment_terms: 'tempo',
+    credit_days: '30',
+    bank_info: '',
   })
 
   const showFeedback = (type: 'success' | 'error', message: string) => {
@@ -64,28 +70,77 @@ export default function SuppliersPage() {
     }, 4500)
   }
 
+  const getCompanyId = useCallback(async () => {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession()
+    if (!session) return null
+
+    const { data: byId } = await supabase
+      .from('users')
+      .select('company_id')
+      .eq('id', session.user.id)
+      .maybeSingle()
+    if (byId?.company_id) return byId.company_id
+
+    if (session.user.email) {
+      const { data: byEmail } = await supabase
+        .from('users')
+        .select('company_id')
+        .eq('email', session.user.email)
+        .maybeSingle()
+      if (byEmail?.company_id) return byEmail.company_id
+    }
+    return null
+  }, [])
+
   const fetchSuppliers = useCallback(async () => {
     setLoading(true)
     try {
-      const { data, error } = await supabase
-        .from('suppliers')
-        .select('*')
-        .order('created_at', { ascending: false })
+      const companyId = await getCompanyId()
 
+      let supQuery = supabase.from('suppliers').select('*').order('created_at', { ascending: false })
+      if (companyId) supQuery = supQuery.eq('company_id', companyId)
+
+      const { data, error } = await supQuery
       if (error) throw error
-      setSuppliers(data || [])
+
+      const supList = data || []
+      const supIds = supList.map((s: any) => s.id)
+
+      const debtMap: Record<string, number> = {}
+      if (supIds.length > 0) {
+        const { data: poData } = await supabase
+          .from('purchase_orders')
+          .select('supplier_id, total_amount, paid_amount, payment_status')
+          .in('supplier_id', supIds)
+          .neq('payment_status', 'paid')
+
+        if (poData) {
+          poData.forEach((po: any) => {
+            const rem = Math.max(0, Number(po.total_amount || 0) - Number(po.paid_amount || 0))
+            debtMap[po.supplier_id] = (debtMap[po.supplier_id] || 0) + rem
+          })
+        }
+      }
+
+      setSuppliers(
+        supList.map((s: any) => ({
+          ...s,
+          outstanding_debt: debtMap[s.id] || 0,
+        }))
+      )
     } catch (err: any) {
       console.error('Error fetching suppliers:', err.message)
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [getCompanyId])
 
   useEffect(() => {
     fetchSuppliers()
   }, [fetchSuppliers])
 
-  // Open Modal (Tambah / Edit)
   const handleOpenModal = (supplier?: Supplier) => {
     if (supplier) {
       setEditingId(supplier.id)
@@ -96,6 +151,9 @@ export default function SuppliersPage() {
         phone: supplier.phone || '',
         email: supplier.email || '',
         address: supplier.address || '',
+        payment_terms: supplier.payment_terms === 'tempo' ? 'tempo' : 'cash',
+        credit_days: String(supplier.credit_days || 30),
+        bank_info: supplier.bank_info || '',
       })
     } else {
       setEditingId(null)
@@ -106,26 +164,34 @@ export default function SuppliersPage() {
         phone: '',
         email: '',
         address: '',
+        payment_terms: 'tempo',
+        credit_days: '30',
+        bank_info: '',
       })
     }
     setIsModalOpen(true)
   }
 
-  // Submit Form (Insert / Update)
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setIsSubmitting(true)
 
-    const payload = {
-      code: formData.code.trim().toUpperCase(),
-      name: formData.name.trim(),
-      contact_person: formData.contact_person.trim(),
-      phone: formData.phone.trim(),
-      email: formData.email.trim(),
-      address: formData.address.trim(),
-    }
-
     try {
+      const companyId = await getCompanyId()
+      const payload: any = {
+        code: formData.code.trim().toUpperCase(),
+        name: formData.name.trim(),
+        contact_person: formData.contact_person.trim(),
+        phone: formData.phone.trim(),
+        email: formData.email.trim(),
+        address: formData.address.trim(),
+        payment_terms: formData.payment_terms,
+        credit_days:
+          formData.payment_terms === 'tempo' ? Math.max(1, Number(formData.credit_days) || 30) : 0,
+        bank_info: formData.bank_info.trim(),
+      }
+      if (companyId) payload.company_id = companyId
+
       if (editingId) {
         const { error } = await supabase.from('suppliers').update(payload).eq('id', editingId)
         if (error) throw error
@@ -145,7 +211,6 @@ export default function SuppliersPage() {
     }
   }
 
-  // Eksekusi Hapus Supplier
   const executeDeleteSupplier = async () => {
     if (!confirmDelete) return
     const { id, name } = confirmDelete
@@ -173,7 +238,6 @@ export default function SuppliersPage() {
     }
   }
 
-  // Filter Search
   const filteredSuppliers = suppliers.filter((s) => {
     const q = searchQuery.toLowerCase()
     return (
@@ -194,7 +258,7 @@ export default function SuppliersPage() {
             <span>Manajemen Supplier & Vendor</span>
           </h1>
           <p className="text-[11px] sm:text-xs text-slate-500 mt-1">
-            Kelola data distributor cat & vendor pabrikan bahan baku untuk pengadaan stok.
+            Kelola data distributor cat, termin tempo kredit (TOP), rekening vendor, & saldo utang toko.
           </p>
         </div>
 
@@ -280,18 +344,28 @@ export default function SuppliersPage() {
               className="bg-white border border-slate-200/90 hover:border-blue-300 p-4 min-[375px]:p-5 rounded-2xl shadow-sm transition flex flex-col justify-between space-y-4 group"
             >
               <div>
-                {/* Header Card */}
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <span className="inline-block px-2.5 py-0.5 bg-blue-50 border border-blue-200/80 text-blue-700 font-mono text-[10px] font-bold rounded-md uppercase">
-                      {supplier.code}
-                    </span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="inline-block px-2.5 py-0.5 bg-blue-50 border border-blue-200/80 text-blue-700 font-mono text-[10px] font-bold rounded-md uppercase">
+                        {supplier.code}
+                      </span>
+                      {supplier.payment_terms === 'tempo' ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-amber-50 border border-amber-200/80 text-amber-700 text-[10px] font-bold rounded-md">
+                          <Clock className="w-2.5 h-2.5" />
+                          <span>TOP {supplier.credit_days || 30} Hari</span>
+                        </span>
+                      ) : (
+                        <span className="inline-block px-2 py-0.5 bg-emerald-50 border border-emerald-200/80 text-emerald-700 text-[10px] font-bold rounded-md">
+                          Cash / Lunas
+                        </span>
+                      )}
+                    </div>
                     <h3 className="text-sm sm:text-base font-bold text-slate-900 mt-2 group-hover:text-blue-600 transition break-words">
                       {supplier.name}
                     </h3>
                   </div>
 
-                  {/* Actions */}
                   <div className="flex items-center gap-1 shrink-0">
                     <button
                       onClick={() => handleOpenModal(supplier)}
@@ -312,7 +386,6 @@ export default function SuppliersPage() {
                   </div>
                 </div>
 
-                {/* Detail Informasi Supplier */}
                 <div className="mt-4 pt-3 border-t border-slate-100 space-y-2 text-xs text-slate-500">
                   <div className="flex items-center gap-2 min-w-0">
                     <User className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -327,6 +400,12 @@ export default function SuppliersPage() {
                     <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <span className="truncate">{supplier.phone || '-'}</span>
                   </div>
+                  {supplier.bank_info && (
+                    <div className="flex items-center gap-2 min-w-0 text-indigo-700 font-medium">
+                      <Landmark className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                      <span className="truncate">{supplier.bank_info}</span>
+                    </div>
+                  )}
                   <div className="flex items-center gap-2 min-w-0">
                     <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <span className="truncate">{supplier.email || '-'}</span>
@@ -338,6 +417,20 @@ export default function SuppliersPage() {
                     </span>
                   </div>
                 </div>
+              </div>
+
+              {/* Footer Saldo Utang Toko ke Supplier */}
+              <div
+                className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between ${
+                  (supplier.outstanding_debt || 0) > 0
+                    ? 'bg-rose-50/80 border-rose-200 text-rose-800'
+                    : 'bg-slate-50 border-slate-200/70 text-slate-600'
+                }`}
+              >
+                <span className="text-[11px] font-medium">Utang Toko ke Vendor:</span>
+                <span className="font-extrabold">
+                  Rp {(supplier.outstanding_debt || 0).toLocaleString('id-ID')}
+                </span>
               </div>
             </div>
           ))}
@@ -419,6 +512,57 @@ export default function SuppliersPage() {
                 </div>
               </div>
 
+              {/* Default Termin & Rekening Bank */}
+              <div className="bg-slate-50 border border-slate-200/80 p-3 rounded-xl space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">
+                      Default Sistem Pembayaran
+                    </label>
+                    <select
+                      value={formData.payment_terms}
+                      onChange={(e) => setFormData({ ...formData, payment_terms: e.target.value })}
+                      className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:border-blue-500"
+                    >
+                      <option value="tempo">Tempo / Utang Kredit (TOP)</option>
+                      <option value="cash">Cash / Transfer Langsung Lunas</option>
+                    </select>
+                  </div>
+
+                  {formData.payment_terms === 'tempo' && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        Jangka Waktu Tempo
+                      </label>
+                      <select
+                        value={formData.credit_days}
+                        onChange={(e) => setFormData({ ...formData, credit_days: e.target.value })}
+                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:border-blue-500"
+                      >
+                        <option value="7">7 Hari</option>
+                        <option value="14">14 Hari (2 Minggu)</option>
+                        <option value="30">30 Hari (1 Bulan)</option>
+                        <option value="45">45 Hari</option>
+                        <option value="60">60 Hari (2 Bulan)</option>
+                      </select>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Rekening Bank Pembayaran Vendor
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Contoh: BCA 1234567890 a.n PT Dulux Indonesia"
+                    value={formData.bank_info}
+                    onChange={(e) => setFormData({ ...formData, bank_info: e.target.value })}
+                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label className="block text-xs font-semibold text-slate-600 mb-1">
                   Email Vendor
@@ -437,7 +581,7 @@ export default function SuppliersPage() {
                   Alamat Lengkap Kantor / Gudang
                 </label>
                 <textarea
-                  rows={3}
+                  rows={2}
                   placeholder="Jl. Industri Cat No. 88, Cikarang..."
                   value={formData.address}
                   onChange={(e) => setFormData({ ...formData, address: e.target.value })}

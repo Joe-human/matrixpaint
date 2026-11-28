@@ -30,6 +30,7 @@ import {
   Store,
   Truck,
   FileText,
+  Wallet,
   Menu,
   Loader2,
   LucideIcon,
@@ -39,6 +40,11 @@ interface MenuItem {
   name: string
   path: string
   icon: LucideIcon
+}
+
+interface MenuSection {
+  title: string
+  items: MenuItem[]
 }
 
 export default function Sidebar() {
@@ -99,45 +105,102 @@ export default function Sidebar() {
     }
   }
 
-  // Definisi Menu Lengkap + Icon
-  const menuByRole: Record<string, MenuItem[]> = {
+  // Definisi Menu Lengkap + Icon (Cashier menampilkan MENU CASHIER di atas & MENU ADMIN di bawahnya)
+  const sectionsByRole: Record<string, MenuSection[]> = {
     owner: [
-      { name: 'Executive Dashboard', path: '/dashboard/owner', icon: LayoutDashboard },
-      { name: 'Manajemen Staf', path: '/dashboard/owner/staff', icon: Users },
-      { name: 'Manajemen Cabang', path: '/dashboard/owner/outlets', icon: Building2 },
-      { name: 'Manajemen Supplier', path: '/dashboard/owner/suppliers', icon: Truck },
-      { name: 'Purchase Order (PO)', path: '/dashboard/owner/purchase-orders', icon: FileText },
-      { name: 'Laporan Finansial', path: '/dashboard/owner/financials', icon: PieChart },
-      { name: 'Audit Log Aktivitas', path: '/dashboard/owner/audit-logs', icon: ClipboardList },
+      {
+        title: 'MENU OWNER',
+        items: [
+          { name: 'Executive Dashboard', path: '/dashboard/owner', icon: LayoutDashboard },
+          { name: 'Manajemen Staf', path: '/dashboard/owner/staff', icon: Users },
+          { name: 'Manajemen Cabang', path: '/dashboard/owner/outlets', icon: Building2 },
+          { name: 'Manajemen Supplier', path: '/dashboard/owner/suppliers', icon: Truck },
+          { name: 'Purchase Order (PO)', path: '/dashboard/owner/purchase-orders', icon: FileText },
+          { name: 'Laporan Finansial', path: '/dashboard/owner/financials', icon: PieChart },
+          { name: 'Audit Log Aktivitas', path: '/dashboard/owner/audit-logs', icon: ClipboardList },
+        ],
+      },
     ],
     admin: [
-      { name: 'Pusat Operasional', path: '/dashboard/admin', icon: LayoutDashboard },
-      { name: 'Katalog Produk Master', path: '/dashboard/admin/products', icon: PackageSearch },
-      { name: 'Manajemen Supplier', path: '/dashboard/admin/suppliers', icon: Truck },
-      { name: 'Purchase Order (PO)', path: '/dashboard/admin/purchase-orders', icon: FileText },
-      { name: 'Transfer Stok Cabang', path: '/dashboard/admin/transfers', icon: ArrowRightLeft },
-      { name: 'Manajemen Stok Cabang', path: '/dashboard/admin/stocks', icon: Boxes },
-      { name: 'Laporan & Rekap', path: '/dashboard/admin/reports', icon: FileBarChart2 },
+      {
+        title: 'MENU ADMIN',
+        items: [
+          { name: 'Pusat Operasional', path: '/dashboard/admin', icon: LayoutDashboard },
+          { name: 'Katalog Produk Master', path: '/dashboard/admin/products', icon: PackageSearch },
+          { name: 'Manajemen Supplier', path: '/dashboard/admin/suppliers', icon: Truck },
+          { name: 'Purchase Order (PO)', path: '/dashboard/admin/purchase-orders', icon: FileText },
+          { name: 'Transfer Stok Cabang', path: '/dashboard/admin/transfers', icon: ArrowRightLeft },
+          { name: 'Manajemen Stok Cabang', path: '/dashboard/admin/stocks', icon: Boxes },
+          { name: 'Laporan & Rekap', path: '/dashboard/admin/reports', icon: FileBarChart2 },
+        ],
+      },
     ],
     cashier: [
-      { name: 'Terminal Kasir', path: '/pos', icon: ShoppingCart },
-      { name: 'Riwayat Transaksi', path: '/pos/history', icon: History },
-      { name: 'Rekap Kasir', path: '/pos/shift', icon: Receipt },
-      { name: 'Pelunasan Bon', path: '/pos/receivables', icon: RotateCcw },
+      {
+        title: 'MENU CASHIER',
+        items: [
+          { name: 'Terminal Kasir', path: '/pos', icon: ShoppingCart },
+          { name: 'Riwayat Transaksi', path: '/pos/history', icon: History },
+          { name: 'Rekap Kasir', path: '/pos/shift', icon: Receipt },
+          { name: 'Pelunasan Bon', path: '/pos/receivables', icon: RotateCcw },
+        ],
+      },
+      {
+        title: 'MENU ADMIN',
+        items: [
+          { name: 'Ringkasan', path: '/pos/admin', icon: LayoutDashboard },
+          { name: 'Produk', path: '/pos/admin/products', icon: PackageSearch },
+          { name: 'Stok Cabang', path: '/pos/admin/stocks', icon: Boxes },
+          { name: 'Barang Masuk (PO)', path: '/pos/admin/purchase-orders', icon: FileText },
+          { name: 'Mutasi Cabang', path: '/pos/admin/transfers', icon: ArrowRightLeft },
+          { name: 'Supplier', path: '/pos/admin/suppliers', icon: Truck },
+          { name: 'Utang Supplier', path: '/pos/admin/payables', icon: Wallet },
+          { name: 'Laporan', path: '/pos/admin/reports', icon: FileBarChart2 },
+        ],
+      },
     ],
     inventory: [
-      { name: 'Stok Gudang Cabang', path: '/inventory', icon: Warehouse },
-      { name: 'Pengajuan Transfer Stok', path: '/inventory/transfer-request', icon: Send },
-      { name: 'Penerimaan Barang Masuk', path: '/inventory/receipts', icon: PackageCheck },
-      { name: 'Stock Opname', path: '/inventory/adjustments', icon: ClipboardCheck },
+      {
+        title: 'MENU INVENTORY',
+        items: [
+          { name: 'Stok Gudang Cabang', path: '/inventory', icon: Warehouse },
+          { name: 'Pengajuan Transfer Stok', path: '/inventory/transfer-request', icon: Send },
+          { name: 'Penerimaan Barang Masuk', path: '/inventory/receipts', icon: PackageCheck },
+          { name: 'Stock Opname', path: '/inventory/adjustments', icon: ClipboardCheck },
+        ],
+      },
     ],
   }
 
-  const currentMenuItems = userRole ? menuByRole[userRole] || [] : []
+  const currentSections = userRole ? sectionsByRole[userRole] || [] : []
   const isPOSTerminal = pathname === '/pos'
 
   return (
     <>
+      {/* Custom Scrollbar Halus & Nyaru Gelap */}
+      <style jsx global>{`
+        .sidebar-subtle-scroll {
+          scrollbar-width: thin;
+          scrollbar-color: transparent transparent;
+        }
+        .sidebar-subtle-scroll:hover {
+          scrollbar-color: rgba(51, 65, 85, 0.45) transparent;
+        }
+        .sidebar-subtle-scroll::-webkit-scrollbar {
+          width: 4px;
+        }
+        .sidebar-subtle-scroll::-webkit-scrollbar-track {
+          background: transparent;
+        }
+        .sidebar-subtle-scroll::-webkit-scrollbar-thumb {
+          background-color: transparent;
+          border-radius: 9999px;
+        }
+        .sidebar-subtle-scroll:hover::-webkit-scrollbar-thumb {
+          background-color: rgba(51, 65, 85, 0.45);
+        }
+      `}</style>
+
       {/* ------------------------------------------------------------- */}
       {/* TOMBOL TOGGLE MOBILE                                          */}
       {/* Di /pos diletakkan di kanan atas agar tidak bentrok keranjang */}
@@ -213,7 +276,10 @@ export default function Sidebar() {
                   </div>
 
                   <p className="text-[10px] text-slate-500 capitalize truncate">
-                    Role: <span className="text-slate-300 font-medium">{userRole || 'Staff'}</span>
+                    Role:{' '}
+                    <span className="text-slate-300 font-medium">
+                      {pathname.startsWith('/pos/admin') ? 'Admin' : userRole || 'Staff'}
+                    </span>
                   </p>
                 </div>
               </div>
@@ -243,43 +309,52 @@ export default function Sidebar() {
             </button>
           </div>
 
-          {/* List Menu Navigasi (Scrollable jika layar pendek) */}
-          <nav className="p-3 space-y-1.5 mt-1 overflow-y-auto flex-1">
-            {(!isCollapsed || isMobileOpen) && userRole && (
-              <p className="px-3 py-1 text-[10px] font-bold text-slate-500 uppercase tracking-widest">
-                Menu {userRole.toUpperCase()}
-              </p>
-            )}
+          {/* List Menu Navigasi (Scrollable dengan scrollbar super halus & nyaru) */}
+          <nav className="p-3 space-y-4 mt-1 overflow-y-auto flex-1 sidebar-subtle-scroll">
+            {currentSections.map((section, sIdx) => (
+              <div
+                key={section.title}
+                className={`space-y-1.5 ${
+                  sIdx > 0 ? 'pt-3 border-t border-slate-800/80' : ''
+                }`}
+              >
+                {(!isCollapsed || isMobileOpen) && (
+                  <p className="px-3 py-1 text-[10px] font-bold text-slate-500 uppercase tracking-widest">
+                    {section.title}
+                  </p>
+                )}
 
-            {currentMenuItems.map((item) => {
-              const isActive = pathname === item.path
-              const IconComponent = item.icon
+                {section.items.map((item) => {
+                  const isActive = pathname === item.path
+                  const IconComponent = item.icon
 
-              return (
-                <Link
-                  key={item.path}
-                  href={item.path}
-                  onClick={() => setIsMobileOpen(false)}
-                  title={isCollapsed && !isMobileOpen ? item.name : undefined}
-                  className={`flex items-center gap-3 px-3 py-3 rounded-xl text-xs font-medium transition-all group ${
-                    isCollapsed && !isMobileOpen ? 'lg:justify-center' : ''
-                  } ${
-                    isActive
-                      ? 'bg-blue-600 text-white font-semibold shadow-lg shadow-blue-600/20'
-                      : 'text-slate-400 hover:bg-slate-900 hover:text-slate-100'
-                  }`}
-                >
-                  <IconComponent
-                    className={`w-5 h-5 shrink-0 transition-transform group-hover:scale-110 ${
-                      isActive ? 'text-white' : 'text-slate-400 group-hover:text-blue-400'
-                    }`}
-                  />
-                  {(!isCollapsed || isMobileOpen) && (
-                    <span className="truncate">{item.name}</span>
-                  )}
-                </Link>
-              )
-            })}
+                  return (
+                    <Link
+                      key={item.path}
+                      href={item.path}
+                      onClick={() => setIsMobileOpen(false)}
+                      title={isCollapsed && !isMobileOpen ? item.name : undefined}
+                      className={`flex items-center gap-3 px-3 py-3 rounded-xl text-xs font-medium transition-all group ${
+                        isCollapsed && !isMobileOpen ? 'lg:justify-center' : ''
+                      } ${
+                        isActive
+                          ? 'bg-blue-600 text-white font-semibold shadow-lg shadow-blue-600/20'
+                          : 'text-slate-400 hover:bg-slate-900 hover:text-slate-100'
+                      }`}
+                    >
+                      <IconComponent
+                        className={`w-5 h-5 shrink-0 transition-transform group-hover:scale-110 ${
+                          isActive ? 'text-white' : 'text-slate-400 group-hover:text-blue-400'
+                        }`}
+                      />
+                      {(!isCollapsed || isMobileOpen) && (
+                        <span className="truncate">{item.name}</span>
+                      )}
+                    </Link>
+                  )
+                })}
+              </div>
+            ))}
           </nav>
         </div>
 

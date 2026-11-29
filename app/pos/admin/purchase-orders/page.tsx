@@ -100,6 +100,7 @@ export default function PurchaseOrdersPage() {
   const [suppliers, setSuppliers] = useState<Supplier[]>([])
   const [outlets, setOutlets] = useState<Outlet[]>([])
   const [products, setProducts] = useState<Product[]>([])
+  const [companyId, setCompanyId] = useState<string | null>(null)
 
   const [loading, setLoading] = useState(true)
   const [searchQuery, setSearchQuery] = useState('')
@@ -159,7 +160,7 @@ export default function PurchaseOrdersPage() {
     return null
   }, [])
 
-  const fetchPurchaseOrders = useCallback(async () => {
+  const fetchPurchaseOrders = useCallback(async (activeCompanyId: string) => {
     const { data, error } = await supabase
       .from('purchase_orders')
       .select(`
@@ -190,6 +191,7 @@ export default function PurchaseOrdersPage() {
           products (name, sku, unit)
         )
       `)
+      .eq('company_id', activeCompanyId)
       .order('created_at', { ascending: false })
 
     if (!error && data) setPurchaseOrders(data as unknown as PurchaseOrder[])
@@ -198,14 +200,34 @@ export default function PurchaseOrdersPage() {
   const initData = useCallback(async () => {
     setLoading(true)
     try {
+      const activeCompanyId = await getCompanyId()
+      setCompanyId(activeCompanyId)
+
+      if (!activeCompanyId) {
+        setPurchaseOrders([])
+        setSuppliers([])
+        setOutlets([])
+        setProducts([])
+        return
+      }
+
       const [, supRes, outRes, prodRes] = await Promise.all([
-        fetchPurchaseOrders(),
+        fetchPurchaseOrders(activeCompanyId),
         supabase
           .from('suppliers')
           .select('id, code, name, contact_person, phone, bank_info, payment_terms, credit_days')
+          .eq('company_id', activeCompanyId)
           .order('name'),
-        supabase.from('outlets').select('id, name').order('name'),
-        supabase.from('products').select('id, name, sku, unit, cost_price').order('name'),
+        supabase
+          .from('outlets')
+          .select('id, name')
+          .eq('company_id', activeCompanyId)
+          .order('name'),
+        supabase
+          .from('products')
+          .select('id, name, sku, unit, cost_price')
+          .eq('company_id', activeCompanyId)
+          .order('name'),
       ])
 
       if (supRes.data) setSuppliers(supRes.data)
@@ -216,13 +238,12 @@ export default function PurchaseOrdersPage() {
     } finally {
       setLoading(false)
     }
-  }, [fetchPurchaseOrders])
+  }, [fetchPurchaseOrders, getCompanyId])
 
   useEffect(() => {
     initData()
   }, [initData])
 
-  // Auto-isi sistem pembayaran & jatuh tempo sesuai profil supplier
   const handleSelectSupplier = (supId: string) => {
     setSelectedSupplier(supId)
     const sup = suppliers.find((s) => s.id === supId)
@@ -324,7 +345,8 @@ export default function PurchaseOrdersPage() {
       const {
         data: { session },
       } = await supabase.auth.getSession()
-      const companyId = await getCompanyId()
+      const activeCompanyId = companyId || (await getCompanyId())
+      if (!activeCompanyId) throw new Error('Company ID tidak ditemukan.')
 
       const now = new Date()
       const poNumber = `PO-${now.getFullYear()}${(now.getMonth() + 1)
@@ -342,7 +364,7 @@ export default function PurchaseOrdersPage() {
         .from('purchase_orders')
         .insert([
           {
-            company_id: companyId,
+            company_id: activeCompanyId,
             po_number: poNumber,
             supplier_id: selectedSupplier,
             outlet_id: selectedOutlet,
@@ -385,14 +407,15 @@ export default function PurchaseOrdersPage() {
       const { error: itemsError } = await supabase.from('po_items').insert(itemsToInsert)
       if (itemsError) throw itemsError
 
-      if (dpNumeric > 0 && companyId) {
+      if (dpNumeric > 0) {
         await supabase.from('supplier_payments').insert([
           {
-            company_id: companyId,
+            company_id: activeCompanyId,
             purchase_order_id: poData.id,
             supplier_id: selectedSupplier,
             amount: dpNumeric,
             payment_method: paymentType === 'cash' ? 'cash' : 'transfer',
+            payment_date: new Date().toISOString().slice(0, 10),
             notes: isTempo ? 'Uang Muka (DP) saat terbit PO' : 'Pembayaran Lunas saat terbit PO',
           },
         ])
@@ -405,6 +428,7 @@ export default function PurchaseOrdersPage() {
               .from('products')
               .update({ cost_price: item.unit_cost })
               .eq('id', item.product_id)
+              .eq('company_id', activeCompanyId)
           }
         }
       }
@@ -415,7 +439,7 @@ export default function PurchaseOrdersPage() {
       )
       setIsModalOpen(false)
       resetForm()
-      fetchPurchaseOrders()
+      fetchPurchaseOrders(activeCompanyId)
     } catch (err: any) {
       showFeedback('error', `Gagal membuat PO: ${err.message || 'Terjadi kesalahan'}`)
     } finally {
@@ -423,12 +447,13 @@ export default function PurchaseOrdersPage() {
     }
   }
 
-  // Konfirmasi Barang Diterima -> Stok Cabang Otomatis Bertambah
   const handleReceiveGoods = async (po: PurchaseOrder) => {
     if (po.status === 'received') return
     setReceivingId(po.id)
     try {
+      const activeCompanyId = companyId || (await getCompanyId())
       const items = po.po_items || []
+
       for (const item of items) {
         const { data: existingStock } = await supabase
           .from('outlet_stocks')
@@ -443,7 +468,7 @@ export default function PurchaseOrdersPage() {
           )
           await supabase
             .from('outlet_stocks')
-            .update({ stock: nextStock })
+            .update({ stock: nextStock, updated_at: new Date().toISOString() })
             .eq('id', existingStock.id)
         } else {
           await supabase.from('outlet_stocks').insert([
@@ -451,16 +476,21 @@ export default function PurchaseOrdersPage() {
               outlet_id: po.outlet_id,
               product_id: item.product_id,
               stock: Number(item.quantity),
+              retail_variants: [],
               min_stock: 3,
             },
           ])
         }
       }
 
-      const { error } = await supabase
+      const updateQuery = supabase
         .from('purchase_orders')
         .update({ status: 'received' })
         .eq('id', po.id)
+
+      const { error } = activeCompanyId
+        ? await updateQuery.eq('company_id', activeCompanyId)
+        : await updateQuery
 
       if (error) throw error
 
@@ -469,7 +499,7 @@ export default function PurchaseOrdersPage() {
         `Barang dari ${po.po_number} berhasil diterima & stok cabang ${po.outlets?.name || ''} otomatis bertambah!`
       )
       setViewingPO(null)
-      fetchPurchaseOrders()
+      if (activeCompanyId) fetchPurchaseOrders(activeCompanyId)
     } catch (err: any) {
       showFeedback('error', `Gagal memproses penerimaan barang: ${err.message}`)
     } finally {
@@ -477,7 +507,6 @@ export default function PurchaseOrdersPage() {
     }
   }
 
-  // Options untuk SearchableSelect
   const supplierOptions: SelectOption[] = suppliers.map((s) => ({
     value: s.id,
     badge: s.code,
@@ -522,13 +551,14 @@ export default function PurchaseOrdersPage() {
             <span>Purchase Order (PO)</span>
           </h1>
           <p className="text-[11px] sm:text-xs text-slate-500 mt-1">
-            Buat & pantau dokumen pemesanan stok per Dus atau satuan ecer ke Supplier untuk setiap cabang.
+            Buat &amp; pantau dokumen pemesanan stok per Dus atau satuan ecer ke Supplier untuk setiap cabang.
           </p>
         </div>
 
         <button
+          type="button"
           onClick={() => setIsModalOpen(true)}
-          className="w-full sm:w-auto px-4 py-2.5 bg-blue-600 hover:bg-blue-500 active:scale-[0.99] text-white font-semibold text-xs rounded-xl transition inline-flex items-center justify-center gap-1.5 shadow-md shadow-blue-600/20"
+          className="w-full sm:w-auto px-4 py-2.5 bg-blue-600 hover:bg-blue-500 active:scale-[0.99] text-white font-semibold text-xs rounded-2xl transition inline-flex items-center justify-center gap-1.5 shadow-md shadow-blue-600/20 cursor-pointer"
         >
           <Plus className="w-4 h-4" />
           <span>Buat PO Baru</span>
@@ -538,7 +568,7 @@ export default function PurchaseOrdersPage() {
       {/* FEEDBACK BANNER */}
       {feedback && (
         <div
-          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-2xl border text-xs font-medium ${
+          className={`flex items-center justify-between gap-3 px-4 py-3.5 rounded-3xl border text-xs font-medium ${
             feedback.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
               : 'bg-rose-50 border-rose-200 text-rose-800'
@@ -553,8 +583,9 @@ export default function PurchaseOrdersPage() {
             <span className="break-words">{feedback.message}</span>
           </div>
           <button
+            type="button"
             onClick={() => setFeedback(null)}
-            className="text-slate-400 hover:text-slate-700 shrink-0 p-1"
+            className="text-slate-400 hover:text-slate-700 shrink-0 p-1 cursor-pointer"
             aria-label="Tutup notifikasi"
           >
             <X className="w-3.5 h-3.5" />
@@ -563,7 +594,7 @@ export default function PurchaseOrdersPage() {
       )}
 
       {/* SEARCH & STATUS FILTER BAR */}
-      <div className="bg-white border border-slate-200/90 rounded-2xl p-3.5 sm:p-4 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="bg-white border border-slate-200/80 rounded-3xl p-3.5 sm:p-4 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex flex-col min-[480px]:flex-row gap-2.5 flex-1">
           <div className="relative flex-1">
             <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -572,7 +603,7 @@ export default function PurchaseOrdersPage() {
               placeholder="Cari No. PO, No. Faktur, Supplier, atau Cabang..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-9 pr-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+              className="w-full pl-9 pr-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
             />
           </div>
 
@@ -580,7 +611,7 @@ export default function PurchaseOrdersPage() {
             aria-label="Filter Status PO"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value as 'ALL' | 'ordered' | 'received')}
-            className="bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-xs font-semibold text-slate-700 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+            className="bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs font-semibold text-slate-700 focus:outline-none focus:bg-white focus:border-blue-500 transition cursor-pointer"
           >
             <option value="ALL">Semua Status</option>
             <option value="ordered">Dikirim ke Gudang</option>
@@ -594,11 +625,11 @@ export default function PurchaseOrdersPage() {
       </div>
 
       {/* DAFTAR DOKUMEN PO */}
-      <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
+      <div className="bg-white border border-slate-200/80 rounded-3xl shadow-sm overflow-hidden">
         {loading ? (
           <div className="p-5 space-y-3 animate-pulse">
             {[1, 2, 3, 4].map((n) => (
-              <div key={n} className="h-16 bg-slate-100 rounded-xl" />
+              <div key={n} className="h-16 bg-slate-100 rounded-2xl" />
             ))}
           </div>
         ) : filteredPOs.length === 0 ? (
@@ -630,18 +661,18 @@ export default function PurchaseOrdersPage() {
                       <button
                         type="button"
                         onClick={() => setViewingPO(po)}
-                        className="font-mono text-xs font-bold text-slate-900 hover:text-blue-600 flex items-center gap-1.5 truncate"
+                        className="font-mono text-xs font-bold text-slate-900 hover:text-blue-600 flex items-center gap-1.5 truncate cursor-pointer"
                       >
                         <FileText className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                         <span className="truncate">{po.po_number}</span>
                       </button>
 
                       {po.status === 'received' ? (
-                        <span className="px-2 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold rounded-md inline-flex items-center gap-1 shrink-0">
+                        <span className="px-2.5 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold rounded-xl inline-flex items-center gap-1 shrink-0">
                           <CheckCircle2 className="w-3 h-3" /> Selesai
                         </span>
                       ) : (
-                        <span className="px-2 py-0.5 bg-amber-50 border border-amber-200 text-amber-700 text-[10px] font-bold rounded-md inline-flex items-center gap-1 shrink-0">
+                        <span className="px-2.5 py-0.5 bg-amber-50 border border-amber-200 text-amber-700 text-[10px] font-bold rounded-xl inline-flex items-center gap-1 shrink-0">
                           <Clock className="w-3 h-3" /> Proses Gudang
                         </span>
                       )}
@@ -680,7 +711,7 @@ export default function PurchaseOrdersPage() {
                             type="button"
                             disabled={receivingId === po.id}
                             onClick={() => handleReceiveGoods(po)}
-                            className="px-2.5 py-1.5 bg-emerald-600 text-white rounded-lg text-[10px] font-bold"
+                            className="px-2.5 py-1.5 bg-emerald-600 text-white rounded-xl text-[10px] font-bold cursor-pointer"
                           >
                             Terima
                           </button>
@@ -688,7 +719,7 @@ export default function PurchaseOrdersPage() {
                         <button
                           type="button"
                           onClick={() => setViewingPO(po)}
-                          className="px-2.5 py-1.5 bg-slate-100 text-slate-700 rounded-lg text-[10px] font-semibold"
+                          className="px-2.5 py-1.5 bg-slate-100 text-slate-700 rounded-xl text-[10px] font-semibold cursor-pointer"
                         >
                           Detail
                         </button>
@@ -703,7 +734,7 @@ export default function PurchaseOrdersPage() {
             <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs sm:text-sm">
                 <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase">
+                  <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
                     <th className="py-3.5 px-4">No. PO</th>
                     <th className="py-3.5 px-4">Supplier / Vendor</th>
                     <th className="py-3.5 px-4">Cabang Tujuan</th>
@@ -725,7 +756,7 @@ export default function PurchaseOrdersPage() {
                           <button
                             type="button"
                             onClick={() => setViewingPO(po)}
-                            className="font-mono font-bold text-slate-900 hover:text-blue-600 inline-flex items-center gap-2"
+                            className="font-mono font-bold text-slate-900 hover:text-blue-600 inline-flex items-center gap-2 cursor-pointer"
                           >
                             <FileText className="w-4 h-4 text-blue-600 shrink-0" />
                             <span>{po.po_number}</span>
@@ -759,12 +790,12 @@ export default function PurchaseOrdersPage() {
                         </td>
                         <td className="py-3.5 px-4 whitespace-nowrap">
                           {po.payment_status === 'paid' || remainingDebt <= 0 ? (
-                            <span className="px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-md text-[10px] font-bold">
+                            <span className="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl text-[10px] font-bold">
                               Lunas ({(po.payment_type || 'cash').toUpperCase()})
                             </span>
                           ) : (
                             <div>
-                              <span className="px-2 py-0.5 bg-rose-50 text-rose-700 border border-rose-200 rounded-md text-[10px] font-bold">
+                              <span className="px-2.5 py-0.5 bg-rose-50 text-rose-700 border border-rose-200 rounded-xl text-[10px] font-bold">
                                 Utang: Rp {remainingDebt.toLocaleString('id-ID')}
                               </span>
                               {po.due_date && (
@@ -777,11 +808,11 @@ export default function PurchaseOrdersPage() {
                         </td>
                         <td className="py-3.5 px-4 whitespace-nowrap">
                           {po.status === 'received' ? (
-                            <span className="px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold rounded-lg inline-flex items-center gap-1">
+                            <span className="px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold rounded-xl inline-flex items-center gap-1">
                               <CheckCircle2 className="w-3 h-3" /> Selesai (Diterima)
                             </span>
                           ) : (
-                            <span className="px-2.5 py-1 bg-amber-50 border border-amber-200 text-amber-700 text-[11px] font-bold rounded-lg inline-flex items-center gap-1">
+                            <span className="px-2.5 py-1 bg-amber-50 border border-amber-200 text-amber-700 text-[11px] font-bold rounded-xl inline-flex items-center gap-1">
                               <Clock className="w-3 h-3" /> Dikirim ke Gudang
                             </span>
                           )}
@@ -792,7 +823,7 @@ export default function PurchaseOrdersPage() {
                               type="button"
                               disabled={receivingId === po.id}
                               onClick={() => handleReceiveGoods(po)}
-                              className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition disabled:opacity-50"
+                              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-[11px] font-bold inline-flex items-center gap-1 transition disabled:opacity-50 cursor-pointer"
                             >
                               {receivingId === po.id ? (
                                 <Loader2 className="w-3 h-3 animate-spin" />
@@ -805,7 +836,7 @@ export default function PurchaseOrdersPage() {
                           <button
                             type="button"
                             onClick={() => setViewingPO(po)}
-                            className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[11px] font-semibold transition"
+                            className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-[11px] font-semibold transition cursor-pointer"
                           >
                             Detail / Cetak
                           </button>
@@ -822,16 +853,17 @@ export default function PurchaseOrdersPage() {
 
       {/* MODAL FORM BUAT PO BARU */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 min-[375px]:p-4">
-          <div className="bg-white border border-slate-200 p-4 min-[375px]:p-5 sm:p-6 rounded-2xl w-full max-w-4xl shadow-2xl space-y-4 max-h-[92dvh] overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 min-[375px]:p-4">
+          <div className="bg-white border border-slate-200 p-4 min-[375px]:p-5 sm:p-6 rounded-3xl w-full max-w-4xl shadow-2xl space-y-4 max-h-[92dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h2 className="text-sm sm:text-base font-bold text-slate-900 flex items-center gap-2">
                 <FileText className="w-4 h-4 sm:w-5 sm:h-5 text-blue-600 shrink-0" />
                 <span>Buat Purchase Order (PO) Baru</span>
               </h2>
               <button
+                type="button"
                 onClick={() => setIsModalOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-100 transition"
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-xl hover:bg-slate-100 transition cursor-pointer"
                 aria-label="Tutup modal"
               >
                 <X className="w-4 h-4" />
@@ -839,7 +871,6 @@ export default function PurchaseOrdersPage() {
             </div>
 
             <form onSubmit={handleSubmitPO} className="space-y-4">
-              {/* Searchable Dropdown Supplier & Outlet */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
@@ -868,8 +899,7 @@ export default function PurchaseOrdersPage() {
                 </div>
               </div>
 
-              {/* Sistem Pembayaran ke Supplier */}
-              <div className="bg-slate-50 border border-slate-200/80 p-3.5 rounded-xl space-y-3">
+              <div className="bg-slate-50 border border-slate-200/80 p-3.5 rounded-2xl space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-bold text-slate-700">
                     Sistem Pembayaran ke Supplier
@@ -887,7 +917,7 @@ export default function PurchaseOrdersPage() {
                           key={opt.id}
                           type="button"
                           onClick={() => setPaymentType(opt.id as any)}
-                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition inline-flex items-center gap-1 ${
+                          className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border transition inline-flex items-center gap-1 cursor-pointer ${
                             active
                               ? opt.id === 'tempo'
                                 ? 'bg-amber-600 text-white border-amber-500'
@@ -951,7 +981,6 @@ export default function PurchaseOrdersPage() {
                 </div>
               </div>
 
-              {/* Dynamic Product Rows dengan Konversi Dus & SearchableSelect */}
               <div className="space-y-3 pt-1">
                 <div className="flex items-center justify-between gap-2">
                   <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
@@ -961,7 +990,7 @@ export default function PurchaseOrdersPage() {
                   <button
                     type="button"
                     onClick={handleAddItemRow}
-                    className="text-xs text-blue-600 hover:text-blue-500 font-bold inline-flex items-center gap-1"
+                    className="text-xs text-blue-600 hover:text-blue-500 font-bold inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" /> Tambah Baris
                   </button>
@@ -983,7 +1012,7 @@ export default function PurchaseOrdersPage() {
                     return (
                       <div
                         key={index}
-                        className="bg-slate-50 p-3 rounded-xl border border-slate-200/80 space-y-2.5"
+                        className="bg-slate-50 p-3 rounded-2xl border border-slate-200/80 space-y-2.5"
                       >
                         <div className="grid grid-cols-12 gap-2 items-center">
                           <div className="col-span-12 lg:col-span-5">
@@ -1004,7 +1033,7 @@ export default function PurchaseOrdersPage() {
                                   purchase_unit: e.target.value as 'unit' | 'dus',
                                 })
                               }
-                              className="w-full px-2.5 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 focus:outline-none focus:border-blue-500"
+                              className="w-full px-2.5 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 focus:outline-none focus:border-blue-500 cursor-pointer"
                             >
                               <option value="dus">Beli per Dus</option>
                               <option value="unit">Ecer ({unitName})</option>
@@ -1051,7 +1080,7 @@ export default function PurchaseOrdersPage() {
                               type="button"
                               onClick={() => handleRemoveItemRow(index)}
                               disabled={poItems.length === 1}
-                              className="p-2 text-slate-400 hover:text-rose-600 disabled:opacity-30 transition rounded-lg hover:bg-rose-50"
+                              className="p-2 text-slate-400 hover:text-rose-600 disabled:opacity-30 transition rounded-lg hover:bg-rose-50 cursor-pointer"
                               aria-label="Hapus baris produk"
                             >
                               <Trash2 className="w-4 h-4" />
@@ -1059,7 +1088,6 @@ export default function PurchaseOrdersPage() {
                           </div>
                         </div>
 
-                        {/* Baris Konversi Dus -> Satuan Stok */}
                         {item.purchase_unit === 'dus' && (
                           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/70 text-[11px]">
                             <div className="flex items-center gap-2">
@@ -1127,11 +1155,11 @@ export default function PurchaseOrdersPage() {
                   placeholder="Keterangan pengiriman, spesifikasi warna, termin pembayaran, dll..."
                   value={poNotes}
                   onChange={(e) => setPoNotes(e.target.value)}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
                 />
               </div>
 
-              <div className="p-3.5 bg-blue-50 border border-blue-200 rounded-xl flex items-center justify-between gap-2 text-xs font-bold text-blue-700">
+              <div className="p-3.5 bg-blue-50 border border-blue-200 rounded-2xl flex items-center justify-between gap-2 text-xs font-bold text-blue-700">
                 <div>
                   <span>TOTAL ESTIMASI PEMBELIAN:</span>
                   {paymentType === 'tempo' && (
@@ -1152,14 +1180,14 @@ export default function PurchaseOrdersPage() {
                 <button
                   type="button"
                   onClick={() => setIsModalOpen(false)}
-                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-semibold rounded-xl transition"
+                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-semibold rounded-2xl transition cursor-pointer"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={isSubmitting}
-                  className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 active:scale-[0.99] text-white text-xs font-semibold rounded-xl transition inline-flex items-center gap-1.5 disabled:opacity-50 shadow-md shadow-blue-600/20"
+                  className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 active:scale-[0.99] text-white text-xs font-semibold rounded-2xl transition inline-flex items-center gap-1.5 disabled:opacity-50 shadow-md shadow-blue-600/20 cursor-pointer"
                 >
                   {isSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>Terbitkan Dokumen PO</span>
@@ -1173,13 +1201,13 @@ export default function PurchaseOrdersPage() {
       {/* MODAL DETAIL & CETAK PO */}
       {viewingPO && (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-2xl p-5 sm:p-6 max-w-2xl w-full space-y-4 shadow-2xl border border-slate-200 max-h-[92dvh] overflow-y-auto">
+          <div className="bg-white rounded-3xl p-5 sm:p-6 max-w-2xl w-full space-y-4 shadow-2xl border border-slate-200 max-h-[92dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="text-sm font-bold text-slate-900">Detail Dokumen Purchase Order</h3>
               <button
                 type="button"
                 onClick={() => setViewingPO(null)}
-                className="text-slate-400 hover:text-slate-700 p-1 rounded-lg"
+                className="text-slate-400 hover:text-slate-700 p-1.5 rounded-xl cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1204,7 +1232,7 @@ export default function PurchaseOrdersPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-4 bg-slate-50 p-3 rounded-xl border border-slate-200/70">
+              <div className="grid grid-cols-2 gap-4 bg-slate-50 p-3.5 rounded-2xl border border-slate-200/70">
                 <div>
                   <p className="text-[10px] font-bold text-slate-400 uppercase">Kepada Vendor:</p>
                   <p className="font-bold text-slate-900 mt-0.5">{viewingPO.suppliers?.name}</p>
@@ -1281,7 +1309,7 @@ export default function PurchaseOrdersPage() {
                   type="button"
                   disabled={receivingId === viewingPO.id}
                   onClick={() => handleReceiveGoods(viewingPO)}
-                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5"
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-2xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <PackageCheck className="w-3.5 h-3.5" />
                   <span>Konfirmasi Terima Barang</span>
@@ -1290,7 +1318,7 @@ export default function PurchaseOrdersPage() {
               <button
                 type="button"
                 onClick={() => window.print()}
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5"
+                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-2xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Printer className="w-3.5 h-3.5" />
                 <span>Cetak / Simpan PDF</span>
@@ -1298,7 +1326,7 @@ export default function PurchaseOrdersPage() {
               <button
                 type="button"
                 onClick={() => setViewingPO(null)}
-                className="px-4 py-2 bg-slate-100 text-slate-700 rounded-xl text-xs font-semibold"
+                className="px-4 py-2 bg-slate-100 text-slate-700 rounded-2xl text-xs font-semibold cursor-pointer"
               >
                 Tutup
               </button>

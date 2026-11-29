@@ -22,11 +22,21 @@ export default function POSLayout({ children }: { children: React.ReactNode }) {
           return
         }
 
-        const { data: userData, error } = await supabase
+        let { data: userData, error } = await supabase
           .from('users')
           .select('role')
-          .eq('email', session.user.email)
-          .single()
+          .eq('id', session.user.id)
+          .maybeSingle()
+
+        if (!userData && session.user.email) {
+          const fallback = await supabase
+            .from('users')
+            .select('role')
+            .eq('email', session.user.email)
+            .maybeSingle()
+          userData = fallback.data
+          error = fallback.error
+        }
 
         if (!isMounted) return
 

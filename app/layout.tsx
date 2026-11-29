@@ -15,18 +15,9 @@ const geistMono = Geist_Mono({
 
 // 1. Metadata PWA & SEO Global
 export const metadata: Metadata = {
-  title: "MatrixPaint — B2B SaaS POS & Inventory",
-  description: "Sistem POS dan Inventory Multi-Cabang Toko Cat Dunia Warna",
+  title: "MatrixPaint",
+  description: "Sistem POS dan Inventory Multi-Cabang Toko Cat",
   manifest: "/manifest.json",
-  icons: {
-    icon: [
-      { url: "/icons/icon-192x192.png", sizes: "192x192", type: "image/png" },
-      { url: "/icons/icon-512x512.png", sizes: "512x512", type: "image/png" },
-    ],
-    apple: [
-      { url: "/icons/apple-touch-icon.png", sizes: "180x180", type: "image/png" },
-    ],
-  },
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",

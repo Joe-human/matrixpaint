@@ -5,7 +5,6 @@ import Link from 'next/link'
 import Image from 'next/image'
 import { usePathname, useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
-import logoMatrixPaint from '@/components/images/logomatrixpaint.jpg'
 import {
   LayoutDashboard,
   Users,
@@ -31,6 +30,7 @@ import {
   Truck,
   FileText,
   Wallet,
+  ShieldCheck,
   Menu,
   Loader2,
   LucideIcon,
@@ -50,7 +50,9 @@ interface MenuSection {
 export default function Sidebar() {
   const [isCollapsed, setIsCollapsed] = useState(true)
   const [isMobileOpen, setIsMobileOpen] = useState(false)
-  const [userRole, setUserRole] = useState<'owner' | 'admin' | 'cashier' | 'inventory' | null>(null)
+  const [userRole, setUserRole] = useState<
+    'superadmin' | 'owner' | 'admin' | 'cashier' | 'inventory' | null
+  >(null)
   const [companyName, setCompanyName] = useState<string>('')
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
@@ -67,9 +69,14 @@ export default function Sidebar() {
 
       const { data: userData } = await supabase
         .from('users')
-        .select('company_id, companies(name)')
+        .select('role, company_id, companies(name)')
         .eq('email', session.user.email)
         .single()
+
+      if (userData?.role === 'superadmin') {
+        setCompanyName('MatrixPaint HQ')
+        return
+      }
 
       if (userData && userData.companies) {
         setCompanyName((userData.companies as any).name || 'Matrix Merchant')
@@ -81,7 +88,8 @@ export default function Sidebar() {
 
   // 1. Deteksi role aktif berdasarkan URL & ambil nama merchant
   useEffect(() => {
-    if (pathname.startsWith('/dashboard/owner')) setUserRole('owner')
+    if (pathname.startsWith('/superadmin')) setUserRole('superadmin')
+    else if (pathname.startsWith('/dashboard/owner')) setUserRole('owner')
     else if (pathname.startsWith('/dashboard/admin')) setUserRole('admin')
     else if (pathname.startsWith('/pos')) setUserRole('cashier')
     else if (pathname.startsWith('/inventory')) setUserRole('inventory')
@@ -107,6 +115,14 @@ export default function Sidebar() {
 
   // Definisi Menu Lengkap + Icon (Cashier menampilkan MENU CASHIER di atas & MENU ADMIN di bawahnya)
   const sectionsByRole: Record<string, MenuSection[]> = {
+    superadmin: [
+      {
+        title: 'MATRIXPAINT HQ',
+        items: [
+          { name: 'Superadmin Center', path: '/superadmin', icon: ShieldCheck },
+        ],
+      },
+    ],
     owner: [
       {
         title: 'MENU OWNER',
@@ -116,6 +132,7 @@ export default function Sidebar() {
           { name: 'Manajemen Cabang', path: '/dashboard/owner/outlets', icon: Building2 },
           { name: 'Manajemen Supplier', path: '/dashboard/owner/suppliers', icon: Truck },
           { name: 'Purchase Order (PO)', path: '/dashboard/owner/purchase-orders', icon: FileText },
+          { name: 'Pelunasan Bon', path: '/dashboard/owner/receivables', icon: RotateCcw },
           { name: 'Laporan Finansial', path: '/dashboard/owner/financials', icon: PieChart },
           { name: 'Audit Log Aktivitas', path: '/dashboard/owner/audit-logs', icon: ClipboardList },
         ],
@@ -254,7 +271,7 @@ export default function Sidebar() {
               <div className="flex items-center gap-3 min-w-0">
                 <div className="w-9 h-9 rounded-xl overflow-hidden p-[1px] bg-gradient-to-tr from-blue-600 to-indigo-500 shadow-md shadow-blue-500/20 shrink-0">
                   <Image
-                    src={logoMatrixPaint}
+                    src="/icons/logomatrixpaint.jpg"
                     alt="MatrixPaint Logo"
                     width={72}
                     height={72}
@@ -286,7 +303,7 @@ export default function Sidebar() {
             ) : (
               <div className="w-9 h-9 mx-auto rounded-xl overflow-hidden p-[1px] bg-gradient-to-tr from-blue-600 to-indigo-500 shadow-md shadow-blue-500/20 shrink-0">
                 <Image
-                  src={logoMatrixPaint}
+                  src="/icons/logomatrixpaint.jpg"
                   alt="MatrixPaint Logo"
                   width={72}
                   height={72}

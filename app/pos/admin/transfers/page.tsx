@@ -37,36 +37,70 @@ export default function AdminTransferHistoryPage() {
     'ALL' | 'pending' | 'approved' | 'completed' | 'rejected'
   >('ALL')
 
-  const fetchTransferLogs = useCallback(async (isManual = false) => {
-    try {
-      if (isManual) setRefreshing(true)
-      else setLoading(true)
+  const getCompanyId = useCallback(async () => {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession()
+    if (!session) return null
 
-      const { data, error } = await supabase
-        .from('stock_transfers')
-        .select(`
-          id,
-          created_at,
-          status,
-          qty,
-          from_outlet_id,
-          to_outlet_id,
-          product_id,
-          from_outlet:outlets!from_outlet_id(name),
-          to_outlet:outlets!to_outlet_id(name),
-          products(name, sku, unit)
-        `)
-        .order('created_at', { ascending: false })
+    const { data: byId } = await supabase
+      .from('users')
+      .select('company_id')
+      .eq('id', session.user.id)
+      .maybeSingle()
+    if (byId?.company_id) return byId.company_id
 
-      if (error) throw error
-      if (data) setLogs(data as unknown as TransferLog[])
-    } catch (err) {
-      console.error('Gagal memuat riwayat mutasi cabang:', err)
-    } finally {
-      setLoading(false)
-      setRefreshing(false)
+    if (session.user.email) {
+      const { data: byEmail } = await supabase
+        .from('users')
+        .select('company_id')
+        .eq('email', session.user.email)
+        .maybeSingle()
+      if (byEmail?.company_id) return byEmail.company_id
     }
+    return null
   }, [])
+
+  const fetchTransferLogs = useCallback(
+    async (isManual = false) => {
+      try {
+        if (isManual) setRefreshing(true)
+        else setLoading(true)
+
+        const companyId = await getCompanyId()
+        if (!companyId) {
+          setLogs([])
+          return
+        }
+
+        const { data, error } = await supabase
+          .from('stock_transfers')
+          .select(`
+            id,
+            created_at,
+            status,
+            qty,
+            from_outlet_id,
+            to_outlet_id,
+            product_id,
+            from_outlet:outlets!from_outlet_id(name),
+            to_outlet:outlets!to_outlet_id(name),
+            products(name, sku, unit)
+          `)
+          .eq('company_id', companyId)
+          .order('created_at', { ascending: false })
+
+        if (error) throw error
+        if (data) setLogs(data as unknown as TransferLog[])
+      } catch (err) {
+        console.error('Gagal memuat riwayat mutasi cabang:', err)
+      } finally {
+        setLoading(false)
+        setRefreshing(false)
+      }
+    },
+    [getCompanyId]
+  )
 
   useEffect(() => {
     fetchTransferLogs()
@@ -130,9 +164,10 @@ export default function AdminTransferHistoryPage() {
         </div>
 
         <button
+          type="button"
           onClick={() => fetchTransferLogs(true)}
           disabled={refreshing || loading}
-          className="self-start sm:self-auto inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 active:scale-[0.98] border border-slate-200 text-slate-700 text-xs font-semibold px-3.5 py-2 rounded-xl shadow-sm transition disabled:opacity-50"
+          className="self-start sm:self-auto inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 active:scale-[0.98] border border-slate-200 text-slate-700 text-xs font-semibold px-3.5 py-2 rounded-2xl shadow-sm transition disabled:opacity-50 cursor-pointer"
         >
           <RefreshCw className={`w-3.5 h-3.5 text-blue-600 ${refreshing ? 'animate-spin' : ''}`} />
           <span>Refresh Riwayat</span>
@@ -140,7 +175,7 @@ export default function AdminTransferHistoryPage() {
       </div>
 
       {/* SEARCH & FILTER BAR */}
-      <div className="bg-white border border-slate-200/90 rounded-2xl p-3.5 sm:p-4 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <div className="bg-white border border-slate-200/80 rounded-3xl p-3.5 sm:p-4 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="relative flex-1">
           <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
           <input
@@ -148,7 +183,7 @@ export default function AdminTransferHistoryPage() {
             placeholder="Cari nama produk, SKU, cabang pengirim, atau cabang penerima..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-9 pr-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+            className="w-full pl-9 pr-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
           />
         </div>
 
@@ -164,10 +199,11 @@ export default function AdminTransferHistoryPage() {
           ).map((tab) => (
             <button
               key={tab.key}
+              type="button"
               onClick={() => setStatusFilter(tab.key)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition whitespace-nowrap ${
+              className={`px-3.5 py-1.5 rounded-2xl text-xs font-semibold transition whitespace-nowrap cursor-pointer ${
                 statusFilter === tab.key
-                  ? 'bg-slate-900 text-white shadow-xs'
+                  ? 'bg-slate-900 text-white shadow-2xs'
                   : 'bg-slate-50 border border-slate-200 text-slate-600 hover:bg-slate-100'
               }`}
             >
@@ -178,7 +214,7 @@ export default function AdminTransferHistoryPage() {
       </div>
 
       {/* DAFTAR RIWAYAT MUTASI */}
-      <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
+      <div className="bg-white border border-slate-200/80 rounded-3xl shadow-sm overflow-hidden">
         <div className="p-4 sm:px-6 border-b border-slate-100 flex items-center justify-between gap-2">
           <span className="font-bold text-xs sm:text-sm text-slate-800">
             Log Perpindahan Stok Cabang
@@ -191,7 +227,7 @@ export default function AdminTransferHistoryPage() {
         {loading ? (
           <div className="p-5 space-y-3 animate-pulse">
             {[1, 2, 3, 4].map((n) => (
-              <div key={n} className="h-20 bg-slate-100 rounded-xl" />
+              <div key={n} className="h-20 bg-slate-100 rounded-2xl" />
             ))}
           </div>
         ) : filteredLogs.length === 0 ? (
@@ -206,13 +242,13 @@ export default function AdminTransferHistoryPage() {
           </div>
         ) : (
           <>
-            {/* TAMPILAN MOBILE (< 768px): CARD LIST */}
+            {/* MOBILE CARD LIST */}
             <div className="md:hidden divide-y divide-slate-100">
               {filteredLogs.map((item) => (
                 <div key={item.id} className="p-3.5 min-[375px]:p-4 space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <span className="font-mono text-[10px] text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
+                      <span className="font-mono text-[10px] text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-lg">
                         {item.products?.sku || '-'}
                       </span>
                       <h3 className="font-bold text-xs sm:text-sm text-slate-900 mt-1 break-words">
@@ -222,8 +258,7 @@ export default function AdminTransferHistoryPage() {
                     <div className="shrink-0">{renderStatusBadge(item.status)}</div>
                   </div>
 
-                  {/* Rute Transfer Cabang */}
-                  <div className="bg-slate-50 border border-slate-200/70 p-2.5 rounded-xl flex items-center justify-between gap-2 text-[11px]">
+                  <div className="bg-slate-50 border border-slate-200/70 p-2.5 rounded-2xl flex items-center justify-between gap-2 text-[11px]">
                     <div className="min-w-0 flex-1">
                       <p className="text-[10px] text-slate-400">Cabang Pengirim</p>
                       <p className="font-semibold text-slate-800 truncate">
@@ -254,18 +289,18 @@ export default function AdminTransferHistoryPage() {
                     </span>
 
                     <span className="font-extrabold text-blue-600">
-                      {item.qty} {item.products?.unit || 'unit'}
+                      {Number(item.qty || 0)} {item.products?.unit || 'unit'}
                     </span>
                   </div>
                 </div>
               ))}
             </div>
 
-            {/* TAMPILAN DESKTOP / TABLET (>= 768px): TABEL */}
+            {/* DESKTOP TABLE */}
             <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs sm:text-sm">
                 <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase">
+                  <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
                     <th className="py-3.5 px-5">Tanggal</th>
                     <th className="py-3.5 px-5">Produk Cat</th>
                     <th className="py-3.5 px-5">Cabang Pengirim</th>
@@ -297,7 +332,7 @@ export default function AdminTransferHistoryPage() {
                         {item.to_outlet?.name || '-'}
                       </td>
                       <td className="py-3.5 px-5 text-center font-extrabold text-blue-600 whitespace-nowrap">
-                        {item.qty} {item.products?.unit || 'unit'}
+                        {Number(item.qty || 0)} {item.products?.unit || 'unit'}
                       </td>
                       <td className="py-3.5 px-5 text-center whitespace-nowrap">
                         {renderStatusBadge(item.status)}

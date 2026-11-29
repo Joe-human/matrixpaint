@@ -21,7 +21,7 @@ interface OutletStockRow {
   product_id: string
   stock: number
   min_stock: number
-  outlets?: { name: string } | null
+  outlets?: { name: string; company_id?: string } | null
   products?: { sku: string; name: string; brand: string; category: string; unit: string } | null
 }
 
@@ -33,6 +33,7 @@ interface Outlet {
 export default function AdminStockManagementPage() {
   const [stocks, setStocks] = useState<OutletStockRow[]>([])
   const [outlets, setOutlets] = useState<Outlet[]>([])
+  const [companyId, setCompanyId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
 
   // Filter States
@@ -47,8 +48,8 @@ export default function AdminStockManagementPage() {
 
   // State Modal Edit Safety Stock (Min Stock)
   const [editingStock, setEditingStock] = useState<OutletStockRow | null>(null)
-  const [editQty, setEditQty] = useState<number>(0)
-  const [editMinStock, setEditMinStock] = useState<number>(3)
+  const [editQty, setEditQty] = useState<string>('0')
+  const [editMinStock, setEditMinStock] = useState<string>('3')
   const [updating, setUpdating] = useState(false)
 
   const showFeedback = (type: 'success' | 'error', message: string) => {
@@ -58,45 +59,88 @@ export default function AdminStockManagementPage() {
     }, 4500)
   }
 
+  const getCompanyId = useCallback(async () => {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession()
+    if (!session) return null
+
+    const { data: byId } = await supabase
+      .from('users')
+      .select('company_id')
+      .eq('id', session.user.id)
+      .maybeSingle()
+    if (byId?.company_id) return byId.company_id
+
+    if (session.user.email) {
+      const { data: byEmail } = await supabase
+        .from('users')
+        .select('company_id')
+        .eq('email', session.user.email)
+        .maybeSingle()
+      if (byEmail?.company_id) return byEmail.company_id
+    }
+    return null
+  }, [])
+
   const fetchStockData = useCallback(async () => {
     try {
       setLoading(true)
+      const activeCompanyId = await getCompanyId()
+      setCompanyId(activeCompanyId)
 
-      const [outletsRes, stocksRes] = await Promise.all([
-        supabase.from('outlets').select('id, name').order('name', { ascending: true }),
-        supabase
-          .from('outlet_stocks')
-          .select(`
-            id,
-            outlet_id,
-            product_id,
-            stock,
-            min_stock,
-            outlets(name),
-            products(sku, name, brand, category, unit)
-          `)
-          .order('stock', { ascending: true }),
-      ])
+      if (!activeCompanyId) {
+        setOutlets([])
+        setStocks([])
+        return
+      }
 
-      if (outletsRes.data) setOutlets(outletsRes.data)
-      if (stocksRes.error) throw stocksRes.error
-      if (stocksRes.data) setStocks(stocksRes.data as unknown as OutletStockRow[])
+      const outletsRes = await supabase
+        .from('outlets')
+        .select('id, name')
+        .eq('company_id', activeCompanyId)
+        .order('name', { ascending: true })
+
+      const outletsList = outletsRes.data || []
+      setOutlets(outletsList)
+
+      const outletIds = outletsList.map((o) => o.id)
+      if (outletIds.length === 0) {
+        setStocks([])
+        return
+      }
+
+      const { data: stocksData, error: stocksErr } = await supabase
+        .from('outlet_stocks')
+        .select(`
+          id,
+          outlet_id,
+          product_id,
+          stock,
+          min_stock,
+          outlets(name, company_id),
+          products(sku, name, brand, category, unit)
+        `)
+        .in('outlet_id', outletIds)
+        .order('stock', { ascending: true })
+
+      if (stocksErr) throw stocksErr
+      setStocks((stocksData as unknown as OutletStockRow[]) || [])
     } catch (err) {
       console.error('Gagal mengambil data stok:', err)
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [getCompanyId])
 
   useEffect(() => {
     fetchStockData()
   }, [fetchStockData])
 
-  // Handle Edit Min Stock & Adjustment
   const handleOpenEdit = (item: OutletStockRow) => {
     setEditingStock(item)
-    setEditQty(Number(item.stock || 0))
-    setEditMinStock(Number(item.min_stock || 3))
+    setEditQty(String(Number(item.stock || 0)))
+    setEditMinStock(String(Number(item.min_stock || 3)))
   }
 
   const handleUpdateStock = async (e: React.FormEvent) => {
@@ -105,11 +149,15 @@ export default function AdminStockManagementPage() {
 
     try {
       setUpdating(true)
+      const nextStock = Number(Number(editQty || 0).toFixed(4))
+      const nextMinStock = Math.max(1, Number(editMinStock) || 3)
+
       const { error } = await supabase
         .from('outlet_stocks')
         .update({
-          stock: Math.max(0, Number(editQty)),
-          min_stock: Math.max(1, Number(editMinStock)),
+          stock: Math.max(0, nextStock),
+          min_stock: nextMinStock,
+          updated_at: new Date().toISOString(),
         })
         .eq('id', editingStock.id)
 
@@ -130,7 +178,6 @@ export default function AdminStockManagementPage() {
     }
   }
 
-  // Filter Logic
   const filteredStocks = stocks.filter((item) => {
     const matchOutlet = selectedOutlet === 'all' || item.outlet_id === selectedOutlet
     const prodName = item.products?.name?.toLowerCase() || ''
@@ -139,14 +186,15 @@ export default function AdminStockManagementPage() {
     const query = searchQuery.toLowerCase()
     const matchSearch =
       prodName.includes(query) || prodSku.includes(query) || prodBrand.includes(query)
-    const isLow = item.stock <= (item.min_stock || 3)
+    const isLow = Number(item.stock || 0) <= Number(item.min_stock || 3)
     const matchLow = !showLowStockOnly || isLow
 
     return matchOutlet && matchSearch && matchLow
   })
 
-  // Summary Metrics
-  const lowStockCount = stocks.filter((s) => s.stock <= (s.min_stock || 3)).length
+  const lowStockCount = stocks.filter(
+    (s) => Number(s.stock || 0) <= Number(s.min_stock || 3)
+  ).length
   const totalPhysicalUnits = stocks.reduce((sum, s) => sum + Number(s.stock || 0), 0)
 
   return (
@@ -155,7 +203,7 @@ export default function AdminStockManagementPage() {
       <div>
         <h1 className="text-lg min-[375px]:text-xl sm:text-2xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
           <Boxes className="w-5 h-5 sm:w-6 sm:h-6 text-blue-600 shrink-0" />
-          <span>Manajemen & Kontrol Stok Cabang</span>
+          <span>Manajemen &amp; Kontrol Stok Cabang</span>
         </h1>
         <p className="text-[11px] sm:text-xs text-slate-500 mt-1">
           Pemantauan ketersediaan barang fisik di seluruh lokasi serta konfigurasi batas minimum stok
@@ -166,7 +214,7 @@ export default function AdminStockManagementPage() {
       {/* FEEDBACK BANNER */}
       {feedback && (
         <div
-          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-2xl border text-xs font-medium ${
+          className={`flex items-center justify-between gap-3 px-4 py-3.5 rounded-3xl border text-xs font-medium ${
             feedback.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
               : 'bg-rose-50 border-rose-200 text-rose-800'
@@ -181,8 +229,9 @@ export default function AdminStockManagementPage() {
             <span className="break-words">{feedback.message}</span>
           </div>
           <button
+            type="button"
             onClick={() => setFeedback(null)}
-            className="text-slate-400 hover:text-slate-700 shrink-0 p-1"
+            className="text-slate-400 hover:text-slate-700 shrink-0 p-1 cursor-pointer"
             aria-label="Tutup notifikasi"
           >
             <X className="w-3.5 h-3.5" />
@@ -192,7 +241,7 @@ export default function AdminStockManagementPage() {
 
       {/* METRIC CARDS */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 sm:gap-5">
-        <div className="bg-white p-4 min-[375px]:p-5 rounded-2xl border border-slate-200/90 shadow-sm flex items-start justify-between gap-3">
+        <div className="bg-white p-4 min-[375px]:p-5 rounded-3xl border border-slate-200/80 shadow-sm flex items-start justify-between gap-3">
           <div>
             <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
               Total Item Fisik
@@ -202,7 +251,7 @@ export default function AdminStockManagementPage() {
               <span className="text-xs font-normal text-slate-500">Unit</span>
             </h2>
           </div>
-          <div className="w-9 h-9 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+          <div className="w-9 h-9 rounded-2xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
             <Package className="w-4 h-4" />
           </div>
         </div>
@@ -210,10 +259,10 @@ export default function AdminStockManagementPage() {
         <button
           type="button"
           onClick={() => setShowLowStockOnly((prev) => !prev)}
-          className={`text-left p-4 min-[375px]:p-5 rounded-2xl border shadow-sm flex items-start justify-between gap-3 transition ${
+          className={`text-left p-4 min-[375px]:p-5 rounded-3xl border shadow-sm flex items-start justify-between gap-3 transition cursor-pointer ${
             showLowStockOnly
               ? 'bg-amber-50/70 border-amber-300 ring-2 ring-amber-500/20'
-              : 'bg-white border-slate-200/90 hover:border-amber-200'
+              : 'bg-white border-slate-200/80 hover:border-amber-200'
           }`}
         >
           <div>
@@ -228,12 +277,12 @@ export default function AdminStockManagementPage() {
               {showLowStockOnly ? 'Filter aktif (klik untuk reset)' : 'Klik untuk filter item kritis'}
             </p>
           </div>
-          <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+          <div className="w-9 h-9 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
             <AlertTriangle className="w-4 h-4" />
           </div>
         </button>
 
-        <div className="bg-white p-4 min-[375px]:p-5 rounded-2xl border border-slate-200/90 shadow-sm flex items-start justify-between gap-3">
+        <div className="bg-white p-4 min-[375px]:p-5 rounded-3xl border border-slate-200/80 shadow-sm flex items-start justify-between gap-3">
           <div>
             <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
               Total Cabang Dipantau
@@ -242,16 +291,15 @@ export default function AdminStockManagementPage() {
               {outlets.length} <span className="text-xs font-normal text-slate-500">Outlet</span>
             </h2>
           </div>
-          <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+          <div className="w-9 h-9 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
             <Building2 className="w-4 h-4" />
           </div>
         </div>
       </div>
 
       {/* FILTER BAR */}
-      <div className="bg-white p-3.5 sm:p-4 border border-slate-200/90 rounded-2xl shadow-sm flex flex-col md:flex-row justify-between items-stretch md:items-center gap-3">
+      <div className="bg-white p-3.5 sm:p-4 border border-slate-200/80 rounded-3xl shadow-sm flex flex-col md:flex-row justify-between items-stretch md:items-center gap-3">
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 flex-1">
-          {/* SEARCH INPUT */}
           <div className="relative flex-1 sm:max-w-xs">
             <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
             <input
@@ -259,16 +307,15 @@ export default function AdminStockManagementPage() {
               placeholder="Cari SKU, nama, atau merek..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-9 pr-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+              className="w-full pl-9 pr-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
             />
           </div>
 
-          {/* OUTLET FILTER */}
           <select
             aria-label="Filter Cabang Toko"
             value={selectedOutlet}
             onChange={(e) => setSelectedOutlet(e.target.value)}
-            className="px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+            className="px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs font-semibold text-slate-700 focus:outline-none focus:bg-white focus:border-blue-500 transition cursor-pointer"
           >
             <option value="all">Semua Cabang Toko</option>
             {outlets.map((o) => (
@@ -279,7 +326,6 @@ export default function AdminStockManagementPage() {
           </select>
         </div>
 
-        {/* CHECKBOX ALERT STOK MENIPIS */}
         <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer select-none">
           <input
             type="checkbox"
@@ -295,7 +341,7 @@ export default function AdminStockManagementPage() {
       </div>
 
       {/* DAFTAR PERSEDIAAN STOK */}
-      <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
+      <div className="bg-white border border-slate-200/80 rounded-3xl shadow-sm overflow-hidden">
         <div className="p-4 sm:px-6 border-b border-slate-100 flex items-center justify-between gap-2">
           <span className="font-bold text-xs sm:text-sm text-slate-800">
             Daftar Persediaan Barang Per Cabang
@@ -308,7 +354,7 @@ export default function AdminStockManagementPage() {
         {loading ? (
           <div className="p-5 space-y-3 animate-pulse">
             {[1, 2, 3, 4].map((n) => (
-              <div key={n} className="h-16 bg-slate-100 rounded-xl" />
+              <div key={n} className="h-16 bg-slate-100 rounded-2xl" />
             ))}
           </div>
         ) : filteredStocks.length === 0 ? (
@@ -323,20 +369,20 @@ export default function AdminStockManagementPage() {
           </div>
         ) : (
           <>
-            {/* TAMPILAN MOBILE (< 768px): CARD LIST */}
+            {/* MOBILE CARD LIST */}
             <div className="md:hidden divide-y divide-slate-100">
               {filteredStocks.map((item) => {
-                const isLow = item.stock <= (item.min_stock || 3)
+                const isLow = Number(item.stock || 0) <= Number(item.min_stock || 3)
                 return (
                   <div key={item.id} className="p-3.5 min-[375px]:p-4 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded">
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-lg">
                             <Building2 className="w-3 h-3 shrink-0" />
                             <span className="truncate">{item.outlets?.name || 'Cabang'}</span>
                           </span>
-                          <span className="font-mono text-[10px] text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
+                          <span className="font-mono text-[10px] text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-lg">
                             {item.products?.sku || '-'}
                           </span>
                         </div>
@@ -346,17 +392,17 @@ export default function AdminStockManagementPage() {
                       </div>
 
                       {isLow ? (
-                        <span className="px-2 py-0.5 bg-amber-50 text-amber-700 border border-amber-200 rounded-full text-[10px] font-bold inline-flex items-center gap-1 shrink-0">
+                        <span className="px-2.5 py-0.5 bg-amber-50 text-amber-700 border border-amber-200 rounded-full text-[10px] font-bold inline-flex items-center gap-1 shrink-0">
                           <AlertTriangle className="w-3 h-3" /> Kritis
                         </span>
                       ) : (
-                        <span className="px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full text-[10px] font-bold inline-flex items-center gap-1 shrink-0">
+                        <span className="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full text-[10px] font-bold inline-flex items-center gap-1 shrink-0">
                           <CheckCircle2 className="w-3 h-3" /> Aman
                         </span>
                       )}
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 bg-slate-50 p-2.5 rounded-xl text-[11px]">
+                    <div className="flex items-center justify-between gap-2 bg-slate-50 p-2.5 rounded-2xl text-[11px]">
                       <div>
                         <p className="text-[10px] text-slate-400">Stok Fisik</p>
                         <p
@@ -377,8 +423,9 @@ export default function AdminStockManagementPage() {
                       </div>
 
                       <button
+                        type="button"
                         onClick={() => handleOpenEdit(item)}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 bg-white hover:bg-slate-100 active:scale-[0.98] text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold transition shadow-xs"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 bg-white hover:bg-slate-100 active:scale-[0.98] text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold transition shadow-2xs cursor-pointer"
                       >
                         <Settings2 className="w-3.5 h-3.5 text-blue-600" />
                         <span>Atur Limit</span>
@@ -389,11 +436,11 @@ export default function AdminStockManagementPage() {
               })}
             </div>
 
-            {/* TAMPILAN DESKTOP / TABLET (>= 768px): TABEL */}
+            {/* DESKTOP TABLE */}
             <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs sm:text-sm">
                 <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase">
+                  <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
                     <th className="py-3.5 px-5">Cabang Toko</th>
                     <th className="py-3.5 px-5">SKU</th>
                     <th className="py-3.5 px-5">Nama Produk</th>
@@ -405,7 +452,7 @@ export default function AdminStockManagementPage() {
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-700 text-xs">
                   {filteredStocks.map((item) => {
-                    const isLow = item.stock <= (item.min_stock || 3)
+                    const isLow = Number(item.stock || 0) <= Number(item.min_stock || 3)
                     return (
                       <tr key={item.id} className="hover:bg-slate-50/70 transition-colors">
                         <td className="py-3.5 px-5 font-bold text-blue-600 whitespace-nowrap">
@@ -439,8 +486,9 @@ export default function AdminStockManagementPage() {
                         </td>
                         <td className="py-3.5 px-5 text-center whitespace-nowrap">
                           <button
+                            type="button"
                             onClick={() => handleOpenEdit(item)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold transition"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold transition cursor-pointer"
                           >
                             <Settings2 className="w-3.5 h-3.5 text-blue-600" />
                             <span>Atur Limit</span>
@@ -458,15 +506,16 @@ export default function AdminStockManagementPage() {
 
       {/* MODAL EDIT MINIMUM STOK */}
       {editingStock && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 min-[375px]:p-4 z-50">
-          <div className="bg-white rounded-2xl p-4 min-[375px]:p-5 sm:p-6 max-w-md w-full space-y-4 shadow-xl border border-slate-200">
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 min-[375px]:p-4 z-50">
+          <div className="bg-white rounded-3xl p-4 min-[375px]:p-5 sm:p-6 max-w-md w-full space-y-4 shadow-xl border border-slate-200">
             <div className="flex justify-between items-center border-b border-slate-100 pb-3">
               <h3 className="text-sm font-bold text-slate-900">
-                Atur Batas Stok & Penyesuaian
+                Atur Batas Stok &amp; Penyesuaian
               </h3>
               <button
+                type="button"
                 onClick={() => setEditingStock(null)}
-                className="text-slate-400 hover:text-slate-700 p-1 rounded-lg hover:bg-slate-100 transition"
+                className="text-slate-400 hover:text-slate-700 p-1.5 rounded-xl hover:bg-slate-100 transition cursor-pointer"
                 aria-label="Tutup modal"
               >
                 <X className="w-4 h-4" />
@@ -474,7 +523,7 @@ export default function AdminStockManagementPage() {
             </div>
 
             <form onSubmit={handleUpdateStock} className="space-y-4">
-              <div className="bg-slate-50 p-3 rounded-xl border border-slate-200/70">
+              <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200/70">
                 <p className="text-xs font-bold text-slate-800 break-words">
                   {editingStock.products?.name}
                 </p>
@@ -485,14 +534,15 @@ export default function AdminStockManagementPage() {
 
               <div>
                 <label className="block text-xs font-semibold text-slate-600 mb-1">
-                  Jumlah Stok Fisik Sekarang
+                  Jumlah Stok Fisik Sekarang ({editingStock.products?.unit || 'unit'})
                 </label>
                 <input
                   type="number"
+                  step="any"
                   min="0"
                   value={editQty}
-                  onChange={(e) => setEditQty(Number(e.target.value))}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                  onChange={(e) => setEditQty(e.target.value)}
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
                   required
                 />
               </div>
@@ -503,10 +553,11 @@ export default function AdminStockManagementPage() {
                 </label>
                 <input
                   type="number"
+                  step="any"
                   min="1"
                   value={editMinStock}
-                  onChange={(e) => setEditMinStock(Number(e.target.value))}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                  onChange={(e) => setEditMinStock(e.target.value)}
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
                   required
                 />
                 <p className="text-[10px] text-slate-400 mt-1 leading-relaxed">
@@ -519,7 +570,7 @@ export default function AdminStockManagementPage() {
                 <button
                   type="submit"
                   disabled={updating}
-                  className="flex-1 py-2.5 bg-blue-600 text-white rounded-xl text-xs font-semibold hover:bg-blue-500 active:scale-[0.99] transition shadow-md shadow-blue-600/20 disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                  className="flex-1 py-2.5 bg-blue-600 text-white rounded-2xl text-xs font-semibold hover:bg-blue-500 active:scale-[0.99] transition shadow-md shadow-blue-600/20 disabled:opacity-50 inline-flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   {updating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>{updating ? 'Menyimpan...' : 'Simpan Perubahan'}</span>
@@ -527,7 +578,7 @@ export default function AdminStockManagementPage() {
                 <button
                   type="button"
                   onClick={() => setEditingStock(null)}
-                  className="px-4 py-2.5 bg-slate-100 text-slate-600 rounded-xl text-xs font-semibold hover:bg-slate-200 transition"
+                  className="px-4 py-2.5 bg-slate-100 text-slate-600 rounded-2xl text-xs font-semibold hover:bg-slate-200 transition cursor-pointer"
                 >
                   Batal
                 </button>

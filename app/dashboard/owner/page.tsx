@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, useEffect, useCallback } from 'react'
+import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import {
   BarChart,
@@ -40,7 +41,6 @@ interface TopProduct {
   revenue: number
 }
 
-// Palette Warna Khusus untuk Setiap Cabang
 const BRANCH_COLORS = [
   '#2563eb', // Blue 600
   '#f97316', // Orange 500
@@ -52,6 +52,7 @@ const BRANCH_COLORS = [
 ]
 
 export default function OwnerDashboardPage() {
+  const router = useRouter()
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [selectedYear, setSelectedYear] = useState<number>(new Date().getFullYear())
@@ -63,27 +64,67 @@ export default function OwnerDashboardPage() {
   const [lowStockList, setLowStockList] = useState<LowStockAlert[]>([])
   const [topProducts, setTopProducts] = useState<TopProduct[]>([])
 
-  // State untuk Data Grafik Bulanan Per Cabang
   const [monthlyChartData, setMonthlyChartData] = useState<Record<string, string | number>[]>([])
   const [outletsList, setOutletsList] = useState<string[]>([])
 
-  const loadOwnerAnalytics = useCallback(async (isManualRefresh = false) => {
-    try {
-      if (isManualRefresh) {
-        setRefreshing(true)
-      } else {
-        setLoading(true)
-      }
+  const loadOwnerAnalytics = useCallback(
+    async (isManualRefresh = false) => {
+      try {
+        if (isManualRefresh) {
+          setRefreshing(true)
+        } else {
+          setLoading(true)
+        }
 
-      // 1. Fetch Seluruh Transaksi Penjualan Global
-      const { data: salesData, error: salesError } = await supabase
-        .from('transactions')
-        .select('created_at, total_amount, outlet_id, outlets(name)')
+        // 0. Ambil company_id milik Owner yang sedang login
+        const {
+          data: { session },
+        } = await supabase.auth.getSession()
+        if (!session?.user?.email) {
+          router.replace('/login')
+          return
+        }
 
-      if (salesError) throw salesError
+        const { data: profile } = await supabase
+          .from('users')
+          .select('company_id')
+          .eq('email', session.user.email)
+          .maybeSingle()
 
-      if (salesData) {
-        // Kumpulkan daftar tahun unik dari transaksi
+        if (!profile?.company_id) {
+          setBranchRevenues([])
+          setLowStockList([])
+          setTopProducts([])
+          return
+        }
+
+        const myCompanyId = profile.company_id
+
+        // Jalankan seluruh query terisolasi company_id secara paralel
+        const [salesRes, stocksRes, itemsRes] = await Promise.all([
+          supabase
+            .from('transactions')
+            .select('created_at, total_amount, outlet_id, outlets(name)')
+            .eq('company_id', myCompanyId),
+          supabase
+            .from('outlet_stocks')
+            .select('stock, min_stock, outlets!inner(name, company_id), products(name)')
+            .eq('outlets.company_id', myCompanyId),
+          supabase
+            .from('transaction_items')
+            .select('qty, subtotal, products(name), transactions!inner(company_id)')
+            .eq('transactions.company_id', myCompanyId),
+        ])
+
+        if (salesRes.error) throw salesRes.error
+        if (stocksRes.error) throw stocksRes.error
+        if (itemsRes.error) throw itemsRes.error
+
+        const salesData = salesRes.data || []
+        const stocksData = stocksRes.data || []
+        const itemsData = itemsRes.data || []
+
+        // 1. Olah Transaksi & Grafik
         const yearsSet = new Set<number>([new Date().getFullYear()])
         salesData.forEach((s: any) => {
           if (s.created_at) {
@@ -96,7 +137,7 @@ export default function OwnerDashboardPage() {
         setTotalRevenue(grandTotal)
         setTotalSalesCount(salesData.length)
 
-        // A. Grouping Omzet Total Per Cabang
+        // Grouping Omzet Total Per Cabang
         const revenueByBranch: Record<string, { name: string; sum: number; count: number }> = {}
         salesData.forEach((s: any) => {
           const outletId = s.outlet_id || 'unassigned'
@@ -118,10 +159,20 @@ export default function OwnerDashboardPage() {
             .sort((a, b) => b.totalRevenue - a.totalRevenue)
         )
 
-        // B. Olah Data untuk Grafik Batang Bulanan Per Cabang (Sesuai Tahun Terpilih)
+        // Olah Grafik Batang Bulanan Per Cabang
         const monthNames = [
-          'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun',
-          'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des',
+          'Jan',
+          'Feb',
+          'Mar',
+          'Apr',
+          'Mei',
+          'Jun',
+          'Jul',
+          'Agu',
+          'Sep',
+          'Okt',
+          'Nov',
+          'Des',
         ]
 
         const uniqueOutlets = Array.from(
@@ -148,16 +199,8 @@ export default function OwnerDashboardPage() {
         })
 
         setMonthlyChartData(Object.values(chartMap))
-      }
 
-      // 2. Fetch Alert Stok Menipis Lintas Cabang
-      const { data: stocksData, error: stocksError } = await supabase
-        .from('outlet_stocks')
-        .select('stock, min_stock, outlets(name), products(name)')
-
-      if (stocksError) throw stocksError
-
-      if (stocksData) {
+        // 2. Olah Alert Stok Menipis Lintas Cabang
         const alerts: LowStockAlert[] = stocksData
           .filter((item: any) => Number(item.stock) <= Number(item.min_stock))
           .map((item: any) => ({
@@ -169,16 +212,8 @@ export default function OwnerDashboardPage() {
           .sort((a, b) => a.stock - b.stock)
 
         setLowStockList(alerts)
-      }
 
-      // 3. Fetch 5 Produk Terlaku (Top 5 Best Seller)
-      const { data: itemsData, error: itemsError } = await supabase
-        .from('transaction_items')
-        .select('qty, subtotal, products(name)')
-
-      if (itemsError) throw itemsError
-
-      if (itemsData) {
+        // 3. Olah 5 Produk Terlaku (Top 5 Best Seller)
         const productMap: Record<string, { name: string; qty: number; revenue: number }> = {}
 
         itemsData.forEach((item: any) => {
@@ -195,14 +230,15 @@ export default function OwnerDashboardPage() {
           .slice(0, 5)
 
         setTopProducts(sortedTopProducts)
+      } catch (err) {
+        console.error('Gagal memuat analitik owner:', err)
+      } finally {
+        setLoading(false)
+        setRefreshing(false)
       }
-    } catch (err) {
-      console.error('Gagal memuat analitik owner:', err)
-    } finally {
-      setLoading(false)
-      setRefreshing(false)
-    }
-  }, [selectedYear])
+    },
+    [selectedYear, router]
+  )
 
   useEffect(() => {
     loadOwnerAnalytics()
@@ -217,7 +253,7 @@ export default function OwnerDashboardPage() {
             Executive Dashboard Owner
           </h1>
           <p className="text-[11px] sm:text-xs text-slate-500 mt-1">
-            Ringkasan performa finansial & operasional seluruh cabang Toko Cat.
+            Ringkasan performa finansial &amp; operasional seluruh cabang Toko Cat Anda.
           </p>
         </div>
 
@@ -226,7 +262,7 @@ export default function OwnerDashboardPage() {
             aria-label="Filter Tahun"
             value={selectedYear}
             onChange={(e) => setSelectedYear(Number(e.target.value))}
-            className="bg-white border border-slate-200 text-slate-700 text-xs font-semibold rounded-xl px-3 py-2 shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+            className="bg-white border border-slate-200 text-slate-700 text-xs font-semibold rounded-2xl px-3.5 py-2.5 shadow-xs focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 cursor-pointer"
           >
             {availableYears.map((yr) => (
               <option key={yr} value={yr}>
@@ -236,9 +272,10 @@ export default function OwnerDashboardPage() {
           </select>
 
           <button
+            type="button"
             onClick={() => loadOwnerAnalytics(true)}
             disabled={refreshing || loading}
-            className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 active:scale-[0.98] border border-slate-200 text-slate-700 text-xs font-semibold px-3 py-2 rounded-xl shadow-sm transition disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 active:scale-[0.98] border border-slate-200 text-slate-700 text-xs font-semibold px-3.5 py-2.5 rounded-2xl shadow-xs transition disabled:opacity-50 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 text-blue-600 ${refreshing ? 'animate-spin' : ''}`} />
             <span className="hidden min-[360px]:inline">Refresh</span>
@@ -250,13 +287,13 @@ export default function OwnerDashboardPage() {
         <div className="space-y-6 animate-pulse">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
             {[1, 2, 3].map((n) => (
-              <div key={n} className="bg-white h-28 rounded-2xl border border-slate-200 p-5" />
+              <div key={n} className="bg-white h-28 rounded-3xl border border-slate-200 p-5" />
             ))}
           </div>
-          <div className="bg-white h-72 sm:h-80 rounded-2xl border border-slate-200 p-5" />
+          <div className="bg-white h-72 sm:h-80 rounded-3xl border border-slate-200 p-5" />
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
             {[1, 2, 3].map((n) => (
-              <div key={n} className="bg-white h-64 rounded-2xl border border-slate-200 p-5" />
+              <div key={n} className="bg-white h-64 rounded-3xl border border-slate-200 p-5" />
             ))}
           </div>
         </div>
@@ -265,7 +302,7 @@ export default function OwnerDashboardPage() {
           {/* TOP METRIC CARDS */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 sm:gap-5">
             {/* Card 1: Total Omzet */}
-            <div className="bg-white p-4 min-[375px]:p-5 sm:p-6 rounded-2xl border border-slate-200/90 shadow-sm flex items-start justify-between gap-3">
+            <div className="bg-white p-4 min-[375px]:p-5 sm:p-6 rounded-3xl border border-slate-200/80 shadow-sm flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
                   Total Omzet Global
@@ -275,13 +312,13 @@ export default function OwnerDashboardPage() {
                 </h2>
                 <p className="text-[11px] text-slate-400 mt-1">Akumulasi dari seluruh cabang</p>
               </div>
-              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
                 <TrendingUp className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
             </div>
 
             {/* Card 2: Total Transaksi */}
-            <div className="bg-white p-4 min-[375px]:p-5 sm:p-6 rounded-2xl border border-slate-200/90 shadow-sm flex items-start justify-between gap-3">
+            <div className="bg-white p-4 min-[375px]:p-5 sm:p-6 rounded-3xl border border-slate-200/80 shadow-sm flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
                   Total Transaksi
@@ -291,13 +328,13 @@ export default function OwnerDashboardPage() {
                 </h2>
                 <p className="text-[11px] text-slate-400 mt-1">Struk berhasil terproses</p>
               </div>
-              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
                 <ShoppingBag className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
             </div>
 
             {/* Card 3: Peringatan Stok */}
-            <div className="bg-white p-4 min-[375px]:p-5 sm:p-6 rounded-2xl border border-slate-200/90 shadow-sm flex items-start justify-between gap-3 sm:col-span-2 lg:col-span-1">
+            <div className="bg-white p-4 min-[375px]:p-5 sm:p-6 rounded-3xl border border-slate-200/80 shadow-sm flex items-start justify-between gap-3 sm:col-span-2 lg:col-span-1">
               <div className="min-w-0">
                 <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
                   Peringatan Stok Menipis
@@ -307,14 +344,14 @@ export default function OwnerDashboardPage() {
                 </h2>
                 <p className="text-[11px] text-slate-400 mt-1">Butuh restock / transfer barang</p>
               </div>
-              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
                 <AlertTriangle className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
             </div>
           </div>
 
           {/* GRAFIK OMZET BULANAN PER CABANG */}
-          <div className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-6 shadow-sm space-y-4">
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-4 sm:p-6 shadow-sm space-y-4">
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center border-b border-slate-100 pb-3 gap-1">
               <div>
                 <h2 className="text-sm font-bold text-slate-900">
@@ -359,7 +396,7 @@ export default function OwnerDashboardPage() {
                       String(name),
                     ]}
                     contentStyle={{
-                      borderRadius: '12px',
+                      borderRadius: '16px',
                       border: '1px solid #e2e8f0',
                       fontSize: '12px',
                       boxShadow: '0 4px 12px rgba(0,0,0,0.06)',
@@ -372,7 +409,7 @@ export default function OwnerDashboardPage() {
                       dataKey={outletName}
                       name={outletName}
                       fill={BRANCH_COLORS[idx % BRANCH_COLORS.length]}
-                      radius={[4, 4, 0, 0]}
+                      radius={[6, 6, 0, 0]}
                       maxBarSize={36}
                     />
                   ))}
@@ -384,7 +421,7 @@ export default function OwnerDashboardPage() {
           {/* GRID SECTION: RINGKASAN CABANG, TOP 5 PRODUK, & STOK MENIPIS */}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
             {/* 1. Omzet Per Cabang */}
-            <div className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-6 shadow-sm flex flex-col">
+            <div className="bg-white border border-slate-200/80 rounded-3xl p-4 sm:p-6 shadow-sm flex flex-col">
               <div className="flex items-center gap-2 border-b border-slate-100 pb-3 mb-3.5">
                 <Building2 className="w-4 h-4 text-blue-600 shrink-0" />
                 <h2 className="text-sm font-bold text-slate-900 truncate">
@@ -398,7 +435,7 @@ export default function OwnerDashboardPage() {
                   branchRevenues.map((b, idx) => (
                     <div
                       key={idx}
-                      className="flex justify-between items-center p-3 bg-slate-50/90 hover:bg-slate-100/80 transition rounded-xl gap-2"
+                      className="flex justify-between items-center p-3 bg-slate-50/90 hover:bg-slate-100/80 transition rounded-2xl gap-2"
                     >
                       <div className="min-w-0">
                         <p className="font-semibold text-xs text-slate-800 truncate">
@@ -418,7 +455,7 @@ export default function OwnerDashboardPage() {
             </div>
 
             {/* 2. Top 5 Produk Terlaku */}
-            <div className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-6 shadow-sm flex flex-col">
+            <div className="bg-white border border-slate-200/80 rounded-3xl p-4 sm:p-6 shadow-sm flex flex-col">
               <div className="flex items-center gap-2 border-b border-slate-100 pb-3 mb-3.5">
                 <Trophy className="w-4 h-4 text-amber-500 shrink-0" />
                 <h2 className="text-sm font-bold text-slate-900 truncate">
@@ -434,7 +471,7 @@ export default function OwnerDashboardPage() {
                   topProducts.map((p, idx) => (
                     <div
                       key={idx}
-                      className="flex justify-between items-center p-3 bg-slate-50/90 hover:bg-slate-100/80 transition rounded-xl text-xs gap-2"
+                      className="flex justify-between items-center p-3 bg-slate-50/90 hover:bg-slate-100/80 transition rounded-2xl text-xs gap-2"
                     >
                       <div className="flex items-center space-x-2.5 min-w-0">
                         <span
@@ -467,7 +504,7 @@ export default function OwnerDashboardPage() {
             </div>
 
             {/* 3. Status Stok Menipis */}
-            <div className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-6 shadow-sm flex flex-col md:col-span-2 lg:col-span-1">
+            <div className="bg-white border border-slate-200/80 rounded-3xl p-4 sm:p-6 shadow-sm flex flex-col md:col-span-2 lg:col-span-1">
               <div className="flex items-center gap-2 border-b border-slate-100 pb-3 mb-3.5">
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
                 <h2 className="text-sm font-bold text-slate-900 truncate">
@@ -483,16 +520,17 @@ export default function OwnerDashboardPage() {
                   lowStockList.map((item, idx) => (
                     <div
                       key={idx}
-                      className="flex justify-between items-center p-3 border border-amber-100 bg-amber-50/50 rounded-xl text-xs gap-2"
+                      className="flex justify-between items-center p-3 border border-amber-100 bg-amber-50/50 rounded-2xl text-xs gap-2"
                     >
                       <div className="min-w-0">
                         <p className="font-semibold text-slate-800 truncate">{item.productName}</p>
                         <p className="text-[11px] text-slate-500 truncate mt-0.5">
-                          Cabang: <span className="font-medium text-slate-700">{item.outletName}</span>
+                          Cabang:{' '}
+                          <span className="font-medium text-slate-700">{item.outletName}</span>
                         </p>
                       </div>
                       <div className="text-right shrink-0">
-                        <span className="px-2 py-0.5 bg-amber-100 text-amber-800 font-bold rounded text-[11px] inline-block">
+                        <span className="px-2.5 py-0.5 bg-amber-100 text-amber-800 font-bold rounded-xl text-[11px] inline-block">
                           Sisa: {item.stock}
                         </span>
                         <p className="text-[10px] text-slate-400 mt-1">Min: {item.minStock}</p>

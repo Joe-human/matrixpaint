@@ -23,7 +23,8 @@ interface PayablePO {
   supplier_id: string
   total_amount: number
   paid_amount: number
-  payment_status: string
+  payment_type: string | null
+  payment_status: string | null
   due_date: string | null
   supplier_invoice_no: string | null
   created_at: string
@@ -47,6 +48,7 @@ interface PaymentLog {
 
 export default function SupplierPayablesPage() {
   const [payables, setPayables] = useState<PayablePO[]>([])
+  const [companyId, setCompanyId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [searchQuery, setSearchQuery] = useState('')
   const [filterTab, setFilterTab] = useState<'UNPAID' | 'PAID' | 'ALL'>('UNPAID')
@@ -98,23 +100,13 @@ export default function SupplierPayablesPage() {
   const fetchPayables = useCallback(async () => {
     try {
       setLoading(true)
-      const companyId = await getCompanyId()
-
-      const { data: supList } = await supabase
-        .from('suppliers')
-        .select('id')
-        .eq('company_id', companyId)
-
-      const supplierIds = (supList || []).map((s: any) => s.id)
-      if (supplierIds.length === 0) {
-        setPayables([])
-        return
-      }
+      const myCompanyId = await getCompanyId()
+      setCompanyId(myCompanyId)
 
       const { data, error } = await supabase
         .from('purchase_orders')
         .select('*, suppliers(code, name, bank_info, phone), outlets(name)')
-        .in('supplier_id', supplierIds)
+        .eq('company_id', myCompanyId)
         .order('due_date', { ascending: true, nullsFirst: false })
 
       if (error) throw error
@@ -139,9 +131,11 @@ export default function SupplierPayablesPage() {
     setReferenceNo('')
     setPayNotes('')
 
+    const activeCompanyId = companyId || (await getCompanyId())
     const { data: logs } = await supabase
       .from('supplier_payments')
       .select('*')
+      .eq('company_id', activeCompanyId)
       .eq('purchase_order_id', po.id)
       .order('created_at', { ascending: false })
 
@@ -169,13 +163,13 @@ export default function SupplierPayablesPage() {
 
     setSavingPay(true)
     try {
-      const companyId = await getCompanyId()
+      const activeCompanyId = companyId || (await getCompanyId())
       const newPaidTotal = Number(payingPO.paid_amount || 0) + nominal
       const isNowPaid = newPaidTotal >= Number(payingPO.total_amount || 0)
 
       const { error: logErr } = await supabase.from('supplier_payments').insert([
         {
-          company_id: companyId,
+          company_id: activeCompanyId,
           purchase_order_id: payingPO.id,
           supplier_id: payingPO.supplier_id,
           amount: nominal,
@@ -194,12 +188,13 @@ export default function SupplierPayablesPage() {
           payment_status: isNowPaid ? 'paid' : 'partial',
         })
         .eq('id', payingPO.id)
+        .eq('company_id', activeCompanyId)
       if (poErr) throw poErr
 
       showFeedback(
         'success',
         isNowPaid
-          ? `Utang PO ${payingPO.po_number} ke ${payingPO.suppliers?.name} resmi LUNAS!`
+          ? `Utang PO ${payingPO.po_number} ke ${payingPO.suppliers?.name || 'Supplier'} resmi LUNAS!`
           : `Cicilan Rp ${nominal.toLocaleString('id-ID')} untuk ${payingPO.po_number} berhasil dicatat!`
       )
       setPayingPO(null)
@@ -251,7 +246,7 @@ export default function SupplierPayablesPage() {
 
       {/* KPI CARDS */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-        <div className="bg-white border border-rose-200/80 rounded-2xl p-4 shadow-sm">
+        <div className="bg-white border border-rose-200/80 rounded-3xl p-4 sm:p-5 shadow-sm">
           <p className="text-[11px] font-bold text-slate-500 uppercase">Total Sisa Utang Toko</p>
           <p className="text-xl sm:text-2xl font-black text-rose-600 mt-1">
             Rp {totalOutstanding.toLocaleString('id-ID')}
@@ -259,7 +254,7 @@ export default function SupplierPayablesPage() {
           <p className="text-[11px] text-slate-400 mt-1">Kewajiban pembayaran ke seluruh vendor</p>
         </div>
 
-        <div className="bg-white border border-amber-200/80 rounded-2xl p-4 shadow-sm">
+        <div className="bg-white border border-amber-200/80 rounded-3xl p-4 sm:p-5 shadow-sm">
           <p className="text-[11px] font-bold text-slate-500 uppercase flex items-center gap-1">
             <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
             <span>Jatuh Tempo / Lewat Tempo</span>
@@ -270,7 +265,7 @@ export default function SupplierPayablesPage() {
           <p className="text-[11px] text-slate-400 mt-1">Prioritas segera dibayar hari ini</p>
         </div>
 
-        <div className="bg-white border border-emerald-200/80 rounded-2xl p-4 shadow-sm">
+        <div className="bg-white border border-emerald-200/80 rounded-3xl p-4 sm:p-5 shadow-sm">
           <p className="text-[11px] font-bold text-slate-500 uppercase">Total Sudah Dibayar</p>
           <p className="text-xl sm:text-2xl font-black text-emerald-600 mt-1">
             Rp {totalPaidAll.toLocaleString('id-ID')}
@@ -282,7 +277,7 @@ export default function SupplierPayablesPage() {
       {/* FEEDBACK */}
       {feedback && (
         <div
-          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-2xl border text-xs font-medium ${
+          className={`flex items-center justify-between gap-3 px-4 py-3.5 rounded-3xl border text-xs font-medium ${
             feedback.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
               : 'bg-rose-50 border-rose-200 text-rose-800'
@@ -296,14 +291,18 @@ export default function SupplierPayablesPage() {
             )}
             <span>{feedback.message}</span>
           </div>
-          <button onClick={() => setFeedback(null)} className="text-slate-400 hover:text-slate-700">
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="text-slate-400 hover:text-slate-700 cursor-pointer"
+          >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
 
       {/* FILTER & SEARCH */}
-      <div className="bg-white border border-slate-200/90 p-3.5 sm:p-4 rounded-2xl shadow-sm flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+      <div className="bg-white border border-slate-200/80 p-3.5 sm:p-4 rounded-3xl shadow-sm flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
         <div className="relative flex-1 max-w-md">
           <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
           <input
@@ -311,7 +310,7 @@ export default function SupplierPayablesPage() {
             placeholder="Cari No. PO, No. Faktur Supplier, atau Nama Vendor..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-9 pr-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500"
+            className="w-full pl-9 pr-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500"
           />
         </div>
 
@@ -325,7 +324,7 @@ export default function SupplierPayablesPage() {
               key={tab.id}
               type="button"
               onClick={() => setFilterTab(tab.id as any)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+              className={`px-3.5 py-2 rounded-2xl text-xs font-bold transition cursor-pointer ${
                 filterTab === tab.id
                   ? 'bg-slate-900 text-white'
                   : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
@@ -338,11 +337,11 @@ export default function SupplierPayablesPage() {
       </div>
 
       {/* TABEL UTANG SUPPLIER */}
-      <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
+      <div className="bg-white border border-slate-200/80 rounded-3xl shadow-sm overflow-hidden">
         {loading ? (
           <div className="p-6 space-y-3 animate-pulse">
             {[1, 2, 3].map((n) => (
-              <div key={n} className="h-14 bg-slate-100 rounded-xl" />
+              <div key={n} className="h-14 bg-slate-100 rounded-2xl" />
             ))}
           </div>
         ) : filteredList.length === 0 ? (
@@ -359,9 +358,9 @@ export default function SupplierPayablesPage() {
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-500 uppercase">
+                <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-bold text-slate-500 uppercase">
                   <th className="py-3.5 px-4">No. PO / Faktur</th>
-                  <th className="py-3.5 px-4">Supplier & Rekening</th>
+                  <th className="py-3.5 px-4">Supplier &amp; Rekening</th>
                   <th className="py-3.5 px-4">Jatuh Tempo</th>
                   <th className="py-3.5 px-4 text-right">Total Tagihan</th>
                   <th className="py-3.5 px-4 text-right">Sudah Dibayar</th>
@@ -399,7 +398,7 @@ export default function SupplierPayablesPage() {
                       <td className="py-3.5 px-4 whitespace-nowrap">
                         {po.due_date ? (
                           <span
-                            className={`px-2 py-0.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 ${
+                            className={`px-2.5 py-0.5 rounded-xl text-[11px] font-bold inline-flex items-center gap-1 ${
                               isOverdue
                                 ? 'bg-rose-100 text-rose-700'
                                 : remaining > 0
@@ -432,7 +431,7 @@ export default function SupplierPayablesPage() {
                           <button
                             type="button"
                             onClick={() => openPayModal(po)}
-                            className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-[11px] font-bold transition shadow-xs"
+                            className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-[11px] font-bold transition shadow-xs cursor-pointer"
                           >
                             Bayar / Cicil
                           </button>
@@ -440,7 +439,7 @@ export default function SupplierPayablesPage() {
                           <button
                             type="button"
                             onClick={() => openPayModal(po)}
-                            className="px-2.5 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg text-[11px] font-bold"
+                            className="px-3 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl text-[11px] font-bold cursor-pointer"
                           >
                             Lunas (Lihat Riwayat)
                           </button>
@@ -458,7 +457,7 @@ export default function SupplierPayablesPage() {
       {/* MODAL BAYAR / CICIL UTANG SUPPLIER */}
       {payingPO && (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-2xl p-5 sm:p-6 max-w-lg w-full space-y-4 shadow-2xl border border-slate-200 max-h-[92dvh] overflow-y-auto">
+          <div className="bg-white rounded-3xl p-5 sm:p-6 max-w-lg w-full space-y-4 shadow-2xl border border-slate-200 max-h-[92dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div>
                 <h3 className="text-sm font-bold text-slate-900">Pembayaran Utang ke Supplier</h3>
@@ -469,14 +468,14 @@ export default function SupplierPayablesPage() {
               <button
                 type="button"
                 onClick={() => setPayingPO(null)}
-                className="text-slate-400 hover:text-slate-700 p-1 rounded-lg"
+                className="text-slate-400 hover:text-slate-700 p-1.5 rounded-xl cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             {payingPO.suppliers?.bank_info && (
-              <div className="bg-indigo-50 border border-indigo-200 px-3 py-2 rounded-xl text-xs text-indigo-800 flex items-center gap-2">
+              <div className="bg-indigo-50 border border-indigo-200 px-3.5 py-2.5 rounded-2xl text-xs text-indigo-800 flex items-center gap-2">
                 <Landmark className="w-4 h-4 text-indigo-600 shrink-0" />
                 <span>
                   Rekening Tujuan: <strong>{payingPO.suppliers.bank_info}</strong>
@@ -498,7 +497,7 @@ export default function SupplierPayablesPage() {
                       required
                       value={payAmount}
                       onChange={(e) => setPayAmount(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:bg-white focus:border-blue-500"
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs font-bold text-slate-900 focus:outline-none focus:bg-white focus:border-blue-500"
                     />
                   </div>
 
@@ -511,7 +510,7 @@ export default function SupplierPayablesPage() {
                       required
                       value={payDate}
                       onChange={(e) => setPayDate(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
                     />
                   </div>
                 </div>
@@ -525,7 +524,7 @@ export default function SupplierPayablesPage() {
                       <button
                         type="button"
                         onClick={() => setPayMethod('transfer')}
-                        className={`py-2 px-2 rounded-xl text-xs font-bold border flex items-center justify-center gap-1 ${
+                        className={`py-2 px-2 rounded-2xl text-xs font-bold border flex items-center justify-center gap-1 cursor-pointer ${
                           payMethod === 'transfer'
                             ? 'bg-blue-600 text-white border-blue-500'
                             : 'bg-slate-50 text-slate-600 border-slate-200'
@@ -537,7 +536,7 @@ export default function SupplierPayablesPage() {
                       <button
                         type="button"
                         onClick={() => setPayMethod('cash')}
-                        className={`py-2 px-2 rounded-xl text-xs font-bold border flex items-center justify-center gap-1 ${
+                        className={`py-2 px-2 rounded-2xl text-xs font-bold border flex items-center justify-center gap-1 cursor-pointer ${
                           payMethod === 'cash'
                             ? 'bg-emerald-600 text-white border-emerald-500'
                             : 'bg-slate-50 text-slate-600 border-slate-200'
@@ -558,7 +557,7 @@ export default function SupplierPayablesPage() {
                       placeholder="Opsional"
                       value={referenceNo}
                       onChange={(e) => setReferenceNo(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
                     />
                   </div>
                 </div>
@@ -572,14 +571,14 @@ export default function SupplierPayablesPage() {
                     placeholder="Contoh: Pelunasan faktur bulan ini"
                     value={payNotes}
                     onChange={(e) => setPayNotes(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
                   />
                 </div>
 
                 <button
                   type="submit"
                   disabled={savingPay}
-                  className="w-full py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold shadow-md transition inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                  className="w-full py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-2xl text-xs font-bold shadow-md transition inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
                 >
                   {savingPay && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>{savingPay ? 'Menyimpan...' : 'Simpan Pembayaran Utang'}</span>
@@ -600,7 +599,7 @@ export default function SupplierPayablesPage() {
                   {paymentHistory.map((log) => (
                     <div
                       key={log.id}
-                      className="p-2.5 bg-slate-50 border border-slate-200/70 rounded-xl flex items-center justify-between text-xs"
+                      className="p-2.5 bg-slate-50 border border-slate-200/70 rounded-2xl flex items-center justify-between text-xs"
                     >
                       <div>
                         <p className="font-bold text-emerald-700">

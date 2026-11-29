@@ -5,7 +5,6 @@ import Image from 'next/image'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
-import logoMatrixPaint from '@/components/images/logomatrixpaint.jpg'
 import { Eye, EyeOff, AlertCircle, Loader2, LogIn } from 'lucide-react'
 
 export default function LoginPage() {
@@ -20,7 +19,9 @@ export default function LoginPage() {
   const redirectByRole = useCallback(
     (role?: string) => {
       const normalized = role?.toLowerCase().trim()
-      if (normalized === 'owner') {
+      if (normalized === 'superadmin') {
+        router.replace('/superadmin')
+      } else if (normalized === 'owner') {
         router.replace('/dashboard/owner')
       } else if (normalized === 'cashier' || normalized === 'admin') {
         // Role admin digabung ke workspace kasir (/pos)
@@ -46,13 +47,28 @@ export default function LoginPage() {
         if (session?.user?.email) {
           const { data: userData } = await supabase
             .from('users')
-            .select('role')
+            .select('role, companies(is_active)')
             .eq('email', session.user.email)
             .single()
 
-          if (isMounted && userData?.role) {
-            redirectByRole(userData.role)
-            return
+          if (userData) {
+            if (
+              userData.role !== 'superadmin' &&
+              (userData.companies as any)?.is_active === false
+            ) {
+              await supabase.auth.signOut()
+              if (isMounted) {
+                setErrorMsg(
+                  'Akun perusahaan Anda sedang dinonaktifkan (Suspend). Hubungi admin MatrixPaint.'
+                )
+              }
+              return
+            }
+
+            if (isMounted && userData.role) {
+              redirectByRole(userData.role)
+              return
+            }
           }
         }
       } catch {
@@ -85,12 +101,22 @@ export default function LoginPage() {
       if (authData.user) {
         const { data: userData, error: userError } = await supabase
           .from('users')
-          .select('role')
+          .select('role, companies(is_active)')
           .eq('email', authData.user.email)
           .single()
 
         if (userError || !userData) {
           throw new Error('Profil pengguna tidak ditemukan di database.')
+        }
+
+        if (
+          userData.role !== 'superadmin' &&
+          (userData.companies as any)?.is_active === false
+        ) {
+          await supabase.auth.signOut()
+          throw new Error(
+            'Akun perusahaan Anda sedang dinonaktifkan (Suspend). Hubungi admin MatrixPaint.'
+          )
         }
 
         redirectByRole(userData.role)
@@ -120,7 +146,7 @@ export default function LoginPage() {
             <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full p-[2px] bg-slate-800 border border-slate-700/80 group-hover:bg-gradient-to-tr group-hover:from-blue-600 group-hover:via-indigo-500 group-hover:to-cyan-400 group-hover:border-transparent group-hover:shadow-[0_0_25px_rgba(37,99,235,0.55)] transition-all duration-300">
               <div className="w-full h-full rounded-full overflow-hidden bg-slate-950">
                 <Image
-                  src={logoMatrixPaint}
+                  src="/icons/logomatrixpaint.jpg"
                   alt="MatrixPaint Logo"
                   width={160}
                   height={160}

@@ -39,6 +39,7 @@ export default function POSShiftPage() {
   const [cashierInfo, setCashierInfo] = useState<{
     id: string
     name: string
+    companyId: string | null
     outletId: string
     outletName: string
   } | null>(null)
@@ -67,9 +68,14 @@ export default function POSShiftPage() {
   }
 
   const fetchShiftTransactions = useCallback(
-    async (startTime: string, outletId: string, cashierId: string) => {
+    async (
+      startTime: string,
+      outletId: string,
+      cashierId: string,
+      companyId?: string | null
+    ) => {
       // 1. Ambil transaksi penjualan selama shift (termasuk logika kembalian tunai vs transfer)
-      const { data: txs } = await supabase
+      let txQuery = supabase
         .from('transactions')
         .select(
           'total_amount, paid_amount, change_amount, change_method, payment_method, payment_status'
@@ -77,6 +83,10 @@ export default function POSShiftPage() {
         .eq('outlet_id', outletId)
         .eq('cashier_id', cashierId)
         .gte('created_at', startTime)
+
+      if (companyId) txQuery = txQuery.eq('company_id', companyId)
+
+      const { data: txs } = await txQuery
 
       if (txs) {
         let netDrawerCash = 0
@@ -114,12 +124,16 @@ export default function POSShiftPage() {
       }
 
       // 2. Ambil pengeluaran kas operasional selama shift
-      const { data: exps } = await supabase
+      let expQuery = supabase
         .from('operational_expenses')
         .select('amount')
         .eq('outlet_id', outletId)
         .eq('cashier_id', cashierId)
         .gte('created_at', startTime)
+
+      if (companyId) expQuery = expQuery.eq('company_id', companyId)
+
+      const { data: exps } = await expQuery
 
       if (exps) {
         const totalExp = exps.reduce((sum, item) => sum + Number(item.amount || 0), 0)
@@ -131,57 +145,102 @@ export default function POSShiftPage() {
     []
   )
 
-  const initShiftSession = useCallback(async () => {
-    try {
-      setLoading(true)
-      const {
-        data: { session },
-      } = await supabase.auth.getSession()
-      if (!session) return
+  const initShiftSession = useCallback(
+    async (silent = false) => {
+      try {
+        if (!silent) setLoading(true)
+        const {
+          data: { session },
+        } = await supabase.auth.getSession()
+        if (!session) return
 
-      const { data: userData } = await supabase
-        .from('users')
-        .select('id, name, outlet_id, outlets(name)')
-        .eq('email', session.user.email)
-        .single()
-
-      if (userData && userData.outlet_id) {
-        setCashierInfo({
-          id: userData.id,
-          name: userData.name || 'Kasir',
-          outletId: userData.outlet_id,
-          outletName: (userData.outlets as any)?.name || 'Cabang Store',
-        })
-
-        const { data: shift } = await supabase
-          .from('cashier_shifts')
-          .select('*')
-          .eq('cashier_id', userData.id)
-          .eq('status', 'open')
-          .order('start_time', { ascending: false })
+        let { data: userData } = await supabase
+          .from('users')
+          .select('id, name, company_id, outlet_id, outlets(name)')
+          .eq('id', session.user.id)
           .maybeSingle()
 
-        if (shift) {
-          setActiveShift(shift as ShiftData)
-          await fetchShiftTransactions(shift.start_time, userData.outlet_id, userData.id)
+        if (!userData && session.user.email) {
+          const fallback = await supabase
+            .from('users')
+            .select('id, name, company_id, outlet_id, outlets(name)')
+            .eq('email', session.user.email)
+            .maybeSingle()
+          userData = fallback.data
         }
+
+        if (userData && userData.outlet_id) {
+          const activeCompanyId = userData.company_id || null
+          setCashierInfo({
+            id: userData.id,
+            name: userData.name || 'Kasir',
+            companyId: activeCompanyId,
+            outletId: userData.outlet_id,
+            outletName: (userData.outlets as any)?.name || 'Cabang Store',
+          })
+
+          const { data: shift, error: shiftErr } = await supabase
+            .from('cashier_shifts')
+            .select('*')
+            .eq('outlet_id', userData.outlet_id)
+            .eq('status', 'open')
+            .order('start_time', { ascending: false })
+            .limit(1)
+            .maybeSingle()
+
+          if (shiftErr) throw shiftErr
+
+          if (shift) {
+            setActiveShift(shift as ShiftData)
+            await fetchShiftTransactions(
+              shift.start_time,
+              userData.outlet_id,
+              userData.id,
+              activeCompanyId
+            )
+          } else {
+            setActiveShift(null)
+          }
+        }
+      } catch (err) {
+        console.error('Gagal memuat sesi shift:', err)
+      } finally {
+        setLoading(false)
       }
-    } catch (err) {
-      console.error('Gagal memuat sesi shift:', err)
-    } finally {
-      setLoading(false)
-    }
-  }, [fetchShiftTransactions])
+    },
+    [fetchShiftTransactions]
+  )
 
   useEffect(() => {
     initShiftSession()
+
+    const handleSync = () => {
+      if (document.visibilityState === 'visible') {
+        initShiftSession(true)
+      }
+    }
+
+    window.addEventListener('focus', handleSync)
+    document.addEventListener('visibilitychange', handleSync)
+    return () => {
+      window.removeEventListener('focus', handleSync)
+      document.removeEventListener('visibilitychange', handleSync)
+    }
   }, [initShiftSession])
 
   const handleManualRefresh = async () => {
-    if (!activeShift || !cashierInfo) return
+    if (!activeShift || !cashierInfo) {
+      await initShiftSession(true)
+      return
+    }
     setRefreshing(true)
     try {
-      await fetchShiftTransactions(activeShift.start_time, cashierInfo.outletId, cashierInfo.id)
+      await fetchShiftTransactions(
+        activeShift.start_time,
+        cashierInfo.outletId,
+        cashierInfo.id,
+        cashierInfo.companyId
+      )
     } finally {
       setRefreshing(false)
     }
@@ -222,7 +281,12 @@ export default function POSShiftPage() {
       setUnpaidSales(0)
       setOperationalExpenses(0)
       showFeedback('success', 'Shift kasir berhasil dibuka! Selamat bertugas.')
-      await fetchShiftTransactions(data.start_time, cashierInfo.outletId, cashierInfo.id)
+      await fetchShiftTransactions(
+        data.start_time,
+        cashierInfo.outletId,
+        cashierInfo.id,
+        cashierInfo.companyId
+      )
     } catch (err: any) {
       showFeedback('error', `Gagal membuka shift: ${err.message || 'Terjadi kesalahan'}`)
     } finally {
@@ -309,7 +373,7 @@ export default function POSShiftPage() {
         <div className="min-w-0">
           <h1 className="text-lg min-[375px]:text-xl sm:text-2xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
             <Clock className="w-5 h-5 sm:w-6 sm:h-6 text-blue-600 shrink-0" />
-            <span>Shift & Rekonsiliasi Kas Kasir</span>
+            <span>Shift &amp; Rekonsiliasi Kas Kasir</span>
           </h1>
           <p className="text-[11px] sm:text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
             <span>
@@ -381,6 +445,7 @@ export default function POSShiftPage() {
             <span className="break-words">{feedback.message}</span>
           </div>
           <button
+            type="button"
             onClick={() => setFeedback(null)}
             className="text-slate-400 hover:text-slate-700 shrink-0 p-1"
             aria-label="Tutup notifikasi"
@@ -506,7 +571,7 @@ export default function POSShiftPage() {
                 <Calculator className="w-4 h-4" />
               </div>
               <div>
-                <h2 className="text-sm font-bold text-slate-900">Tutup Shift & Hitung Kas Laci</h2>
+                <h2 className="text-sm font-bold text-slate-900">Tutup Shift &amp; Hitung Kas Laci</h2>
                 <p className="text-[11px] text-slate-400">
                   Bandingkan catatan sistem dengan uang tunai fisik di laci.
                 </p>
@@ -567,16 +632,16 @@ export default function POSShiftPage() {
                     cashDifference === 0
                       ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                       : cashDifference > 0
-                        ? 'bg-blue-50 text-blue-700 border-blue-200'
-                        : 'bg-rose-50 text-rose-700 border-rose-200'
+                      ? 'bg-blue-50 text-blue-700 border-blue-200'
+                      : 'bg-rose-50 text-rose-700 border-rose-200'
                   }`}
                 >
                   <span>
                     {cashDifference === 0
                       ? 'Kas Sesuai (Klop)'
                       : cashDifference > 0
-                        ? 'Selisih Lebih'
-                        : 'Selisih Kurang'}
+                      ? 'Selisih Lebih'
+                      : 'Selisih Kurang'}
                   </span>
                   <span>
                     {cashDifference > 0 ? '+' : ''}Rp {cashDifference.toLocaleString('id-ID')}
@@ -590,7 +655,7 @@ export default function POSShiftPage() {
                 className="w-full py-3 bg-rose-600 hover:bg-rose-500 active:scale-[0.99] text-white font-bold rounded-xl text-xs transition shadow-md shadow-rose-600/20 disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
               >
                 <StopCircle className="w-4 h-4" />
-                <span>Selesaikan Shift & Tutup Kas</span>
+                <span>Selesaikan Shift &amp; Tutup Kas</span>
               </button>
             </form>
           </div>
@@ -633,8 +698,8 @@ export default function POSShiftPage() {
                     cashDifference === 0
                       ? 'text-emerald-600'
                       : cashDifference > 0
-                        ? 'text-blue-600'
-                        : 'text-rose-600'
+                      ? 'text-blue-600'
+                      : 'text-rose-600'
                   }`}
                 >
                   {cashDifference > 0 ? '+' : ''}Rp {cashDifference.toLocaleString('id-ID')}

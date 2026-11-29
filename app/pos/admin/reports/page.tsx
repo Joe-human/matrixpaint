@@ -53,9 +53,40 @@ export default function ReportsPage() {
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [])
 
+  const getCompanyId = useCallback(async () => {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession()
+    if (!session) return null
+
+    const { data: byId } = await supabase
+      .from('users')
+      .select('company_id')
+      .eq('id', session.user.id)
+      .maybeSingle()
+    if (byId?.company_id) return byId.company_id
+
+    if (session.user.email) {
+      const { data: byEmail } = await supabase
+        .from('users')
+        .select('company_id')
+        .eq('email', session.user.email)
+        .maybeSingle()
+      if (byEmail?.company_id) return byEmail.company_id
+    }
+    return null
+  }, [])
+
   const fetchReport = useCallback(async () => {
     try {
       setLoading(true)
+      const companyId = await getCompanyId()
+      if (!companyId) {
+        setOutlets([])
+        setReportData([])
+        return
+      }
+
       const startDate = new Date()
 
       if (period === 'daily') startDate.setHours(0, 0, 0, 0)
@@ -68,15 +99,23 @@ export default function ReportsPage() {
       }
 
       const [outletsRes, productsRes, txItemsRes] = await Promise.all([
-        supabase.from('outlets').select('id, name').order('name', { ascending: true }),
-        supabase.from('products').select(`
-          id, sku, name, unit, price, cost_price, outlet_stocks(outlet_id, stock)
-        `),
+        supabase
+          .from('outlets')
+          .select('id, name')
+          .eq('company_id', companyId)
+          .order('name', { ascending: true }),
+        supabase
+          .from('products')
+          .select(`
+            id, sku, name, unit, price, cost_price, outlet_stocks(outlet_id, stock)
+          `)
+          .eq('company_id', companyId),
         supabase
           .from('transaction_items')
           .select(`
-            product_id, qty, subtotal, transactions!inner(created_at, outlet_id)
+            product_id, qty, subtotal, transactions!inner(created_at, outlet_id, company_id)
           `)
+          .eq('transactions.company_id', companyId)
           .gte('transactions.created_at', startDate.toISOString()),
       ])
 
@@ -133,7 +172,7 @@ export default function ReportsPage() {
     } finally {
       setLoading(false)
     }
-  }, [period])
+  }, [getCompanyId, period])
 
   useEffect(() => {
     const now = new Date()
@@ -191,7 +230,7 @@ export default function ReportsPage() {
       </head>
       <body>
         <div class="title">MATRIXPAINT — LAPORAN REKAP ${branchLabel} (${periodName})</div>
-        <div class="subtitle">Tanggal Ekspor: ${printDate} | Enterprise POS & Inventory Management</div>
+        <div class="subtitle">Tanggal Ekspor: ${printDate} | Enterprise POS &amp; Inventory Management</div>
         <br/>
         <table border="1" cellspacing="0" cellpadding="6">
           <thead>
@@ -225,7 +264,7 @@ export default function ReportsPage() {
                 <td class="center">${r.totalQtySold}</td>
                 <td class="center">${r.totalStock}</td>
                 <td class="num">Rp ${r.totalCost.toLocaleString('id-ID')}</td>
-                <td class="num">Rp ${r.totalRevenue.toLocaleString('id-ID')}</td>
+                <td className="num">Rp ${r.totalRevenue.toLocaleString('id-ID')}</td>
                 <td class="num">Rp ${(r.totalRevenue - r.totalCost).toLocaleString('id-ID')}</td>
               </tr>`
               )
@@ -289,11 +328,11 @@ export default function ReportsPage() {
 
       <div className="p-3 min-[375px]:p-4 sm:p-6 lg:p-8 pb-24 md:pb-8 max-w-7xl mx-auto space-y-5 sm:space-y-6 print-full-width print:p-0 print:m-0 print:bg-white">
         {/* HEADER WEBSITE */}
-        <div className="bg-white p-4 sm:p-6 rounded-2xl border border-slate-200/90 shadow-sm flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 print:hidden">
+        <div className="bg-white p-4 sm:p-6 rounded-3xl border border-slate-200/80 shadow-sm flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 print:hidden">
           <div>
             <h1 className="text-lg min-[375px]:text-xl sm:text-2xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
               <BarChart3 className="w-5 h-5 sm:w-6 sm:h-6 text-blue-600 shrink-0" />
-              <span>Laporan & Rekap Operasional Per Cabang</span>
+              <span>Laporan &amp; Rekap Operasional Per Cabang</span>
             </h1>
             <p className="text-[11px] sm:text-xs text-slate-500 mt-1">
               Rekapitulasi rincian barang, cabang, HPP, omzet, dan sisa stok fisik.
@@ -301,12 +340,13 @@ export default function ReportsPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto justify-between lg:justify-end">
-            <div className="bg-slate-100 p-1 rounded-xl border border-slate-200 flex space-x-1 text-xs">
+            <div className="bg-slate-100 p-1 rounded-2xl border border-slate-200 flex space-x-1 text-xs">
               {(['daily', 'monthly', 'yearly'] as const).map((p) => (
                 <button
                   key={p}
+                  type="button"
                   onClick={() => setPeriod(p)}
-                  className={`px-3 py-1.5 rounded-lg font-semibold transition ${
+                  className={`px-3.5 py-1.5 rounded-xl font-semibold transition cursor-pointer ${
                     period === p
                       ? 'bg-white text-slate-900 shadow-sm'
                       : 'text-slate-600 hover:text-slate-900'
@@ -319,8 +359,9 @@ export default function ReportsPage() {
 
             <div className="relative" ref={exportMenuRef}>
               <button
+                type="button"
                 onClick={() => setShowExportMenu((prev) => !prev)}
-                className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-white rounded-xl text-xs font-semibold shadow-md shadow-emerald-600/20 transition inline-flex items-center gap-1.5"
+                className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-white rounded-2xl text-xs font-semibold shadow-md shadow-emerald-600/20 transition inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Export</span>
@@ -328,17 +369,19 @@ export default function ReportsPage() {
               </button>
 
               {showExportMenu && (
-                <div className="absolute right-0 mt-2 w-52 bg-white border border-slate-200 rounded-xl shadow-2xl z-50 py-1 text-xs divide-y divide-slate-100">
+                <div className="absolute right-0 mt-2 w-52 bg-white border border-slate-200 rounded-2xl shadow-2xl z-50 py-1 text-xs divide-y divide-slate-100">
                   <button
+                    type="button"
                     onClick={exportToExcel}
-                    className="w-full text-left px-4 py-3 hover:bg-slate-50 font-semibold text-slate-700 flex items-center gap-2.5 transition"
+                    className="w-full text-left px-4 py-3 hover:bg-slate-50 font-semibold text-slate-700 flex items-center gap-2.5 transition cursor-pointer"
                   >
                     <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
                     <span>Export Excel (.xls)</span>
                   </button>
                   <button
+                    type="button"
                     onClick={exportToPDF}
-                    className="w-full text-left px-4 py-3 hover:bg-slate-50 font-semibold text-slate-700 flex items-center gap-2.5 transition"
+                    className="w-full text-left px-4 py-3 hover:bg-slate-50 font-semibold text-slate-700 flex items-center gap-2.5 transition cursor-pointer"
                   >
                     <Printer className="w-4 h-4 text-rose-600 shrink-0" />
                     <span>Cetak PDF / Print</span>
@@ -350,7 +393,7 @@ export default function ReportsPage() {
         </div>
 
         {/* FILTER CABANG & CARI PRODUK */}
-        <div className="bg-white border border-slate-200/90 rounded-2xl p-3.5 sm:p-4 shadow-sm flex flex-col sm:flex-row gap-3 print:hidden">
+        <div className="bg-white border border-slate-200/80 rounded-3xl p-3.5 sm:p-4 shadow-sm flex flex-col sm:flex-row gap-3 print:hidden">
           <div className="relative flex-1">
             <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
             <input
@@ -358,7 +401,7 @@ export default function ReportsPage() {
               placeholder="Cari kode SKU atau nama barang..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-9 pr-3.5 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+              className="w-full bg-slate-50 border border-slate-200 rounded-2xl pl-9 pr-3.5 py-2.5 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
             />
           </div>
 
@@ -366,7 +409,7 @@ export default function ReportsPage() {
             aria-label="Filter Cabang"
             value={selectedOutletId}
             onChange={(e) => setSelectedOutletId(e.target.value)}
-            className="bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-xs font-semibold text-slate-700 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+            className="bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs font-semibold text-slate-700 focus:outline-none focus:bg-white focus:border-blue-500 transition cursor-pointer"
           >
             <option value="ALL">Semua Cabang ({outlets.length})</option>
             {outlets.map((o) => (
@@ -385,7 +428,7 @@ export default function ReportsPage() {
                 MATRIX<span className="text-blue-600">PAINT</span>
               </h1>
               <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wide">
-                Enterprise POS & Inventory Management System
+                Enterprise POS &amp; Inventory Management System
               </p>
             </div>
             <div className="text-right">
@@ -401,25 +444,25 @@ export default function ReportsPage() {
 
         {/* CARDS STATISTIK */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 print:grid-cols-4 print:gap-2 print:mb-4">
-          <div className="bg-white p-3.5 sm:p-4 rounded-xl border border-slate-200/90 shadow-sm print:p-2.5 print:border-slate-300">
+          <div className="bg-white p-4 sm:p-5 rounded-3xl border border-slate-200/80 shadow-sm print:p-2.5 print:border-slate-300">
             <p className="text-[10px] font-bold text-slate-400 uppercase">Total Terjual</p>
             <p className="text-sm min-[375px]:text-base sm:text-lg font-extrabold text-slate-900 mt-1">
               {grandTotalQtySold.toLocaleString('id-ID')} Item
             </p>
           </div>
-          <div className="bg-white p-3.5 sm:p-4 rounded-xl border border-slate-200/90 shadow-sm print:p-2.5 print:border-slate-300">
+          <div className="bg-white p-4 sm:p-5 rounded-3xl border border-slate-200/80 shadow-sm print:p-2.5 print:border-slate-300">
             <p className="text-[10px] font-bold text-slate-400 uppercase">Total Sisa Stok</p>
             <p className="text-sm min-[375px]:text-base sm:text-lg font-extrabold text-blue-600 mt-1">
               {grandTotalStock.toLocaleString('id-ID')} Unit
             </p>
           </div>
-          <div className="bg-white p-3.5 sm:p-4 rounded-xl border border-slate-200/90 shadow-sm print:p-2.5 print:border-slate-300">
+          <div className="bg-white p-4 sm:p-5 rounded-3xl border border-slate-200/80 shadow-sm print:p-2.5 print:border-slate-300">
             <p className="text-[10px] font-bold text-slate-400 uppercase">Total Omzet</p>
             <p className="text-sm min-[375px]:text-base sm:text-lg font-extrabold text-emerald-600 mt-1 break-words">
               Rp {grandTotalRevenue.toLocaleString('id-ID')}
             </p>
           </div>
-          <div className="bg-white p-3.5 sm:p-4 rounded-xl border border-slate-200/90 shadow-sm print:p-2.5 print:border-slate-300">
+          <div className="bg-white p-4 sm:p-5 rounded-3xl border border-slate-200/80 shadow-sm print:p-2.5 print:border-slate-300">
             <p className="text-[10px] font-bold text-slate-400 uppercase">Estimasi Laba Kotor</p>
             <p className="text-sm min-[375px]:text-base sm:text-lg font-extrabold text-indigo-600 mt-1 break-words">
               Rp {grandTotalProfit.toLocaleString('id-ID')}
@@ -428,11 +471,11 @@ export default function ReportsPage() {
         </div>
 
         {/* HASIL LAPORAN PER CABANG */}
-        <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden print:border print:border-slate-300 print:shadow-none">
+        <div className="bg-white border border-slate-200/80 rounded-3xl shadow-sm overflow-hidden print:border print:border-slate-300 print:shadow-none">
           {loading ? (
             <div className="p-5 space-y-3 animate-pulse">
               {[1, 2, 3, 4].map((n) => (
-                <div key={n} className="h-16 bg-slate-100 rounded-xl" />
+                <div key={n} className="h-16 bg-slate-100 rounded-2xl" />
               ))}
             </div>
           ) : filteredData.length === 0 ? (
@@ -447,7 +490,7 @@ export default function ReportsPage() {
             </div>
           ) : (
             <>
-              {/* TAMPILAN MOBILE (< 768px): CARD LIST (Disembunyikan saat Print PDF) */}
+              {/* TAMPILAN MOBILE (< 768px): CARD LIST */}
               <div className="md:hidden divide-y divide-slate-100 print:hidden">
                 {filteredData.map((row) => (
                   <div
@@ -456,7 +499,7 @@ export default function ReportsPage() {
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <span className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded">
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-lg">
                           <Building2 className="w-3 h-3 shrink-0" />
                           <span className="truncate">{row.outletName}</span>
                         </span>
@@ -469,16 +512,16 @@ export default function ReportsPage() {
                       </div>
 
                       <div className="text-right shrink-0 space-y-1">
-                        <span className="block px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-800">
+                        <span className="block px-2 py-0.5 rounded-lg text-[10px] font-bold bg-slate-100 text-slate-800">
                           Terjual: {row.totalQtySold}
                         </span>
-                        <span className="block px-2 py-0.5 rounded text-[10px] font-bold bg-blue-50 text-blue-700">
+                        <span className="block px-2 py-0.5 rounded-lg text-[10px] font-bold bg-blue-50 text-blue-700">
                           Sisa: {row.totalStock}
                         </span>
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2 bg-slate-50 p-2.5 rounded-xl text-[11px]">
+                    <div className="grid grid-cols-2 gap-2 bg-slate-50 p-2.5 rounded-2xl text-[11px]">
                       <div>
                         <p className="text-[10px] text-slate-400">Modal / HPP</p>
                         <p className="font-semibold text-slate-700 mt-0.5">

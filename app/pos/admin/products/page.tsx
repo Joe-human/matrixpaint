@@ -73,14 +73,17 @@ const UNITS = [
   { value: 'roll', label: 'Roll' },
 ]
 
-// Helper konversi takaran terhadap 1 unit stok induk (1 stok liter = 1000ml, 1 stok kg = 1000gr)
+function isFractionUnit(unitValue: string): boolean {
+  const norm = unitValue.trim().toLowerCase()
+  return norm === 'kg' || norm === 'liter'
+}
+
 function inferQtyFromLabel(rawLabel: string, unit: string): string {
   const clean = rawLabel.trim().toLowerCase()
   if (!clean) return ''
 
   const normUnit = unit.toLowerCase()
 
-  // 1. Cek format pecahan seperti "1/8", "1/4", "1/2"
   const fractionMatch = clean.match(/^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/)
   if (fractionMatch) {
     const num = parseFloat(fractionMatch[1])
@@ -90,23 +93,19 @@ function inferQtyFromLabel(rawLabel: string, unit: string): string {
     }
   }
 
-  // 2. Cek angka + satuan di label
   const numMatch = clean.match(/^(\d+(?:[.,]\d+)?)\s*(ml|l|liter|gr|gram|g|kg)?/)
   if (numMatch) {
     const val = parseFloat(numMatch[1].replace(',', '.'))
     const suffix = numMatch[2] || ''
 
     if (!Number.isNaN(val) && val > 0) {
-      // Untuk produk satuan liter: basis 1 stok = 1 liter (1000ml)
       if (normUnit === 'liter') {
         if (suffix === 'l' || suffix === 'liter') {
           return String(Number(val.toFixed(4)))
         }
-        // Misal "100ml", "250ml", "500ml", atau "250" -> 250 / 1000 = 0.25
         return String(Number((val / 1000).toFixed(4)))
       }
 
-      // Untuk produk satuan kg: basis 1 stok = 1kg (1000gr)
       if (normUnit === 'kg') {
         if (suffix === 'gr' || suffix === 'gram' || suffix === 'g') {
           return String(Number((val / 1000).toFixed(4)))
@@ -132,15 +131,14 @@ function sanitizeVariants(drafts: RetailVariantDraft[] = []): RetailVariant[] {
 }
 
 export default function MasterProductsPage() {
+  const [companyId, setCompanyId] = useState<string | null>(null)
   const [products, setProducts] = useState<ProductMaster[]>([])
   const [outlets, setOutlets] = useState<Outlet[]>([])
   const [loading, setLoading] = useState(true)
 
-  // Filter & Pencarian Katalog
   const [searchQuery, setSearchQuery] = useState('')
   const [filterCategory, setFilterCategory] = useState('ALL')
 
-  // Banner Notifikasi Non-Blocking
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
     null
   )
@@ -154,7 +152,6 @@ export default function MasterProductsPage() {
   const [costPrice, setCostPrice] = useState('')
   const [unit, setUnit] = useState('kaleng')
 
-  // State Stok Awal, Harga Khusus, & Varian Eceran (kg/liter) per Cabang
   const [initialStocks, setInitialStocks] = useState<Record<string, number>>({})
   const [initialOutletPrices, setInitialOutletPrices] = useState<Record<string, string>>({})
   const [initialVariants, setInitialVariants] = useState<Record<string, RetailVariantDraft[]>>({})
@@ -182,74 +179,103 @@ export default function MasterProductsPage() {
   const [confirmDelete, setConfirmDelete] = useState<{ id: string; name: string } | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
 
-  const showFeedback = (type: 'success' | 'error', message: string) => {
+  const showFeedback = useCallback((type: 'success' | 'error', message: string) => {
     setFeedback({ type, message })
     setTimeout(() => {
       setFeedback((prev) => (prev?.message === message ? null : prev))
     }, 5000)
-  }
+  }, [])
 
-  const getAdminCompanyId = useCallback(async () => {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser()
-    if (!user) throw new Error('Sesi login tidak ditemukan, silakan login ulang.')
+  const resolveCompanyId = useCallback(
+    async (forceRefresh = false): Promise<string> => {
+      if (!forceRefresh && companyId) return companyId
 
-    let companyId: string | null = null
-    const { data: profileById } = await supabase
-      .from('users')
-      .select('company_id')
-      .eq('id', user.id)
-      .maybeSingle()
+      const {
+        data: { user },
+        error: authErr,
+      } = await supabase.auth.getUser()
 
-    if (profileById?.company_id) {
-      companyId = profileById.company_id
-    } else if (user.email) {
-      const { data: profileByEmail } = await supabase
+      if (authErr || !user) {
+        throw new Error('Sesi login tidak ditemukan, silakan login ulang.')
+      }
+
+      let resolvedId: string | null = null
+
+      const { data: profileById } = await supabase
         .from('users')
         .select('company_id')
-        .eq('email', user.email)
+        .eq('id', user.id)
         .maybeSingle()
-      companyId = profileByEmail?.company_id || null
-    }
 
-    if (!companyId) throw new Error('Company ID tidak ditemukan pada akun Admin ini.')
-    return companyId
-  }, [])
+      if (profileById?.company_id) {
+        resolvedId = profileById.company_id
+      } else if (user.email) {
+        const { data: profileByEmail } = await supabase
+          .from('users')
+          .select('company_id')
+          .ilike('email', user.email)
+          .maybeSingle()
+        resolvedId = profileByEmail?.company_id || null
+      }
+
+      if (!resolvedId) {
+        throw new Error('Company ID tidak ditemukan pada profil akun Admin ini.')
+      }
+
+      setCompanyId(resolvedId)
+      return resolvedId
+    },
+    [companyId]
+  )
 
   const fetchMasterData = useCallback(async () => {
     try {
       setLoading(true)
-      const companyId = await getAdminCompanyId()
+      const activeCompanyId = await resolveCompanyId()
 
-      const { data: outletsData, error: outletErr } = await supabase
-        .from('outlets')
-        .select('id, name')
-        .eq('company_id', companyId)
-        .order('name', { ascending: true })
+      const [outletRes, prodRes] = await Promise.all([
+        supabase
+          .from('outlets')
+          .select('id, name')
+          .eq('company_id', activeCompanyId)
+          .order('name', { ascending: true }),
+        supabase
+          .from('products')
+          .select('*')
+          .eq('company_id', activeCompanyId)
+          .order('created_at', { ascending: false }),
+      ])
 
-      if (outletErr) throw outletErr
-      setOutlets(outletsData || [])
+      if (outletRes.error) throw outletRes.error
+      if (prodRes.error) throw prodRes.error
 
-      const { data: productsData, error: prodErr } = await supabase
-        .from('products')
-        .select('*')
-        .eq('company_id', companyId)
-        .order('created_at', { ascending: false })
-
-      if (prodErr) throw prodErr
-      setProducts((productsData as ProductMaster[]) || [])
+      setOutlets(outletRes.data || [])
+      setProducts((prodRes.data as ProductMaster[]) || [])
     } catch (err: any) {
       console.error('Gagal mengambil katalog master:', err)
       showFeedback('error', err.message || 'Gagal memuat data katalog perusahaan.')
     } finally {
       setLoading(false)
     }
-  }, [getAdminCompanyId])
+  }, [resolveCompanyId, showFeedback])
 
   useEffect(() => {
     fetchMasterData()
   }, [fetchMasterData])
+
+  const handleUnitChange = (nextUnit: string) => {
+    setUnit(nextUnit)
+    if (!isFractionUnit(nextUnit)) {
+      setInitialVariants({})
+    }
+  }
+
+  const handleEditUnitChange = (nextUnit: string) => {
+    setEditUnit(nextUnit)
+    if (!isFractionUnit(nextUnit)) {
+      setEditVariants({})
+    }
+  }
 
   const handleStockChange = (outletId: string, value: string) => {
     setInitialStocks((prev) => ({
@@ -279,7 +305,6 @@ export default function MasterProductsPage() {
     }))
   }
 
-  // HELPER VARIANT ECERAN PER CABANG (KHUSUS KG & LITER)
   const addVariantRow = (
     setter: React.Dispatch<React.SetStateAction<Record<string, RetailVariantDraft[]>>>,
     outletId: string
@@ -301,7 +326,7 @@ export default function MasterProductsPage() {
     setter((prev) => {
       const list = [...(prev[outletId] || [])]
       const current = { ...list[index], [field]: value }
-      if (field === 'label') {
+      if (field === 'label' && isFractionUnit(activeUnit)) {
         const inferred = inferQtyFromLabel(value, activeUnit)
         if (inferred) {
           current.qty = inferred
@@ -323,7 +348,6 @@ export default function MasterProductsPage() {
     }))
   }
 
-  // DOWNLOAD TEMPLATE EXCEL
   const handleDownloadTemplate = () => {
     const sampleRow: Record<string, any> = {
       SKU: 'CAT-OPL-KG',
@@ -345,7 +369,6 @@ export default function MasterProductsPage() {
     XLSX.writeFile(workbook, 'Template_Import_Katalog_MatrixPaint.xlsx')
   }
 
-  // EXPORT KATALOG KE EXCEL
   const handleExportExcel = async () => {
     try {
       const outletIds = outlets.map((o) => o.id)
@@ -398,7 +421,6 @@ export default function MasterProductsPage() {
     }
   }
 
-  // IMPORT KATALOG DARI EXCEL
   const handleImportExcel = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
@@ -407,7 +429,7 @@ export default function MasterProductsPage() {
     setFeedback(null)
 
     try {
-      const companyId = await getAdminCompanyId()
+      const activeCompanyId = await resolveCompanyId()
       const buffer = await file.arrayBuffer()
       const workbook = XLSX.read(buffer, { type: 'array' })
       const sheetName = workbook.SheetNames[0]
@@ -421,7 +443,9 @@ export default function MasterProductsPage() {
 
       for (const row of rawRows) {
         const rawSku = String(row.SKU || row.sku || '').trim().toUpperCase()
-        const rawName = String(row.Nama_Produk || row.nama_produk || row.Name || row.name || '').trim()
+        const rawName = String(
+          row.Nama_Produk || row.nama_produk || row.Name || row.name || ''
+        ).trim()
         if (!rawSku || !rawName) continue
 
         const rawCategory = String(row.Kategori || row.category || 'Cat & Coating').trim()
@@ -433,14 +457,14 @@ export default function MasterProductsPage() {
         const { data: existingProd } = await supabase
           .from('products')
           .select('id')
-          .eq('company_id', companyId)
+          .eq('company_id', activeCompanyId)
           .eq('sku', rawSku)
           .maybeSingle()
 
         let productId = existingProd?.id
 
         if (productId) {
-          await supabase
+          const { error: updErr } = await supabase
             .from('products')
             .update({
               name: rawName,
@@ -451,12 +475,15 @@ export default function MasterProductsPage() {
               cost_price: rawCost,
             })
             .eq('id', productId)
+            .eq('company_id', activeCompanyId)
+
+          if (updErr) throw updErr
         } else {
           const { data: insertedProd, error: insErr } = await supabase
             .from('products')
             .insert([
               {
-                company_id: companyId,
+                company_id: activeCompanyId,
                 sku: rawSku,
                 name: rawName,
                 category: rawCategory,
@@ -469,7 +496,12 @@ export default function MasterProductsPage() {
             .select('id')
             .single()
 
-          if (insErr) throw insErr
+          if (insErr) {
+            if (insErr.code === '23505') {
+              throw new Error(`Kode SKU "${rawSku}" sudah digunakan di database. Gunakan SKU unik.`)
+            }
+            throw insErr
+          }
           productId = insertedProd.id
         }
 
@@ -498,7 +530,7 @@ export default function MasterProductsPage() {
             .maybeSingle()
 
           if (existingOutletStock) {
-            await supabase
+            const { error: stUpdErr } = await supabase
               .from('outlet_stocks')
               .update({
                 stock: parsedStock !== null ? parsedStock : existingOutletStock.stock,
@@ -506,16 +538,20 @@ export default function MasterProductsPage() {
                   priceColKey !== undefined ? parsedOutletPrice : existingOutletStock.selling_price,
               })
               .eq('id', existingOutletStock.id)
+
+            if (stUpdErr) throw stUpdErr
           } else {
-            await supabase.from('outlet_stocks').insert([
+            const { error: stInsErr } = await supabase.from('outlet_stocks').insert([
               {
                 outlet_id: outlet.id,
                 product_id: productId,
                 stock: parsedStock ?? 0,
                 selling_price: parsedOutletPrice,
+                retail_variants: [],
                 min_stock: 3,
               },
             ])
+            if (stInsErr) throw stInsErr
           }
         }
 
@@ -523,7 +559,7 @@ export default function MasterProductsPage() {
       }
 
       showFeedback('success', `Import selesai! ${successCount} produk berhasil diproses dari Excel.`)
-      fetchMasterData()
+      await fetchMasterData()
     } catch (err: any) {
       showFeedback('error', `Gagal import Excel: ${err.message || 'Format file tidak sesuai'}`)
     } finally {
@@ -539,15 +575,16 @@ export default function MasterProductsPage() {
     setFeedback(null)
 
     try {
-      const companyId = await getAdminCompanyId()
-      const supportsFraction = ['kg', 'liter'].includes(unit.toLowerCase())
+      const activeCompanyId = await resolveCompanyId()
+      const supportsFraction = isFractionUnit(unit)
+      const cleanSku = sku.trim().toUpperCase()
 
       const { data: newProd, error: prodError } = await supabase
         .from('products')
         .insert([
           {
-            company_id: companyId,
-            sku: sku.trim().toUpperCase(),
+            company_id: activeCompanyId,
+            sku: cleanSku,
             name: name.trim(),
             brand: brand.trim(),
             category,
@@ -559,7 +596,12 @@ export default function MasterProductsPage() {
         .select()
         .single()
 
-      if (prodError) throw prodError
+      if (prodError) {
+        if (prodError.code === '23505') {
+          throw new Error(`Kode SKU "${cleanSku}" sudah terdaftar. Gunakan kode SKU lain.`)
+        }
+        throw prodError
+      }
 
       if (newProd && outlets.length > 0) {
         const stockRows = outlets.map((outlet) => {
@@ -595,7 +637,7 @@ export default function MasterProductsPage() {
       setInitialStocks({})
       setInitialOutletPrices({})
       setInitialVariants({})
-      fetchMasterData()
+      await fetchMasterData()
     } catch (err: any) {
       showFeedback('error', `Gagal menambah produk: ${err.message || 'Terjadi kesalahan'}`)
     } finally {
@@ -615,14 +657,18 @@ export default function MasterProductsPage() {
     setEditUnit(prod.unit || 'kaleng')
 
     const outletIds = outlets.map((o) => o.id)
-    const { data: stockData } =
+    const { data: stockData, error: stockErr } =
       outletIds.length > 0
         ? await supabase
             .from('outlet_stocks')
             .select('outlet_id, stock, selling_price, retail_variants')
             .eq('product_id', prod.id)
             .in('outlet_id', outletIds)
-        : { data: [] }
+        : { data: [], error: null }
+
+    if (stockErr) {
+      console.error('Gagal memuat stok cabang produk:', stockErr)
+    }
 
     const stockMap: Record<string, number> = {}
     const priceMap: Record<string, string> = {}
@@ -653,12 +699,14 @@ export default function MasterProductsPage() {
 
     try {
       setUpdating(true)
-      const supportsFraction = ['kg', 'liter'].includes(editUnit.toLowerCase())
+      const activeCompanyId = await resolveCompanyId()
+      const supportsFraction = isFractionUnit(editUnit)
+      const cleanEditSku = editSku.trim().toUpperCase()
 
       const { error: updateError } = await supabase
         .from('products')
         .update({
-          sku: editSku.trim().toUpperCase(),
+          sku: cleanEditSku,
           name: editName.trim(),
           brand: editBrand.trim(),
           category: editCategory,
@@ -667,8 +715,14 @@ export default function MasterProductsPage() {
           unit: editUnit,
         })
         .eq('id', editingProduct.id)
+        .eq('company_id', activeCompanyId)
 
-      if (updateError) throw updateError
+      if (updateError) {
+        if (updateError.code === '23505') {
+          throw new Error(`Kode SKU "${cleanEditSku}" sudah digunakan produk lain.`)
+        }
+        throw updateError
+      }
 
       for (const outlet of outlets) {
         const newStockQty = editStocks[outlet.id] ?? 0
@@ -685,7 +739,7 @@ export default function MasterProductsPage() {
           .maybeSingle()
 
         if (existingStock) {
-          await supabase
+          const { error: stUpdErr } = await supabase
             .from('outlet_stocks')
             .update({
               stock: newStockQty,
@@ -693,8 +747,10 @@ export default function MasterProductsPage() {
               retail_variants: cleanVariants,
             })
             .eq('id', existingStock.id)
+
+          if (stUpdErr) throw stUpdErr
         } else {
-          await supabase.from('outlet_stocks').insert([
+          const { error: stInsErr } = await supabase.from('outlet_stocks').insert([
             {
               outlet_id: outlet.id,
               product_id: editingProduct.id,
@@ -704,12 +760,14 @@ export default function MasterProductsPage() {
               min_stock: 3,
             },
           ])
+
+          if (stInsErr) throw stInsErr
         }
       }
 
       showFeedback('success', `Data produk "${editName.trim()}" & harga/varian cabang diperbarui!`)
       setEditingProduct(null)
-      fetchMasterData()
+      await fetchMasterData()
     } catch (err: any) {
       showFeedback('error', `Gagal memperbarui produk: ${err.message || 'Terjadi kesalahan'}`)
     } finally {
@@ -724,9 +782,14 @@ export default function MasterProductsPage() {
 
     setDeletingId(prodId)
     try {
+      const activeCompanyId = await resolveCompanyId()
       await supabase.from('outlet_stocks').delete().eq('product_id', prodId)
 
-      const { error } = await supabase.from('products').delete().eq('id', prodId)
+      const { error } = await supabase
+        .from('products')
+        .delete()
+        .eq('id', prodId)
+        .eq('company_id', activeCompanyId)
 
       if (error) {
         if (error.code === '23503') {
@@ -739,7 +802,7 @@ export default function MasterProductsPage() {
 
       showFeedback('success', `Produk "${prodName}" berhasil dihapus dari katalog.`)
       setConfirmDelete(null)
-      fetchMasterData()
+      await fetchMasterData()
     } catch (err: any) {
       showFeedback('error', `Gagal menghapus produk: ${err.message}`)
       setConfirmDelete(null)
@@ -758,8 +821,8 @@ export default function MasterProductsPage() {
     return matchesCat && matchesQuery
   })
 
-  const isAddFractionUnit = ['kg', 'liter'].includes(unit.toLowerCase())
-  const isEditFractionUnit = ['kg', 'liter'].includes(editUnit.toLowerCase())
+  const isAddFractionUnit = isFractionUnit(unit)
+  const isEditFractionUnit = isFractionUnit(editUnit)
 
   const getStockLabel = (u: string) => {
     const norm = u.toLowerCase()
@@ -775,7 +838,7 @@ export default function MasterProductsPage() {
         <div>
           <h1 className="text-lg min-[375px]:text-xl sm:text-2xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
             <Boxes className="w-5 h-5 sm:w-6 sm:h-6 text-blue-600 shrink-0" />
-            <span>Katalog Produk Master & Alokasi Stok</span>
+            <span>Katalog Produk Master &amp; Alokasi Stok</span>
           </h1>
           <p className="text-[11px] sm:text-xs text-slate-500 mt-1">
             Kelola katalog terpusat, satuan kiloan/liter eceran bebas per cabang (1 stok = 1 liter / 1 kg), harga khusus cabang, dan import/export Excel.
@@ -786,7 +849,7 @@ export default function MasterProductsPage() {
           <button
             type="button"
             onClick={handleDownloadTemplate}
-            className="px-3 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold transition inline-flex items-center gap-1.5 shadow-2xs"
+            className="px-3.5 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-2xl text-xs font-semibold transition inline-flex items-center gap-1.5 shadow-2xs cursor-pointer"
           >
             <FileSpreadsheet className="w-3.5 h-3.5 text-slate-500" />
             <span>Template Excel</span>
@@ -795,7 +858,7 @@ export default function MasterProductsPage() {
           <button
             type="button"
             onClick={handleExportExcel}
-            className="px-3 py-2 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 text-emerald-700 rounded-xl text-xs font-semibold transition inline-flex items-center gap-1.5"
+            className="px-3.5 py-2.5 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 text-emerald-700 rounded-2xl text-xs font-semibold transition inline-flex items-center gap-1.5 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Export Excel</span>
@@ -812,7 +875,7 @@ export default function MasterProductsPage() {
             type="button"
             disabled={importing}
             onClick={() => fileInputRef.current?.click()}
-            className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold transition inline-flex items-center gap-1.5 shadow-sm disabled:opacity-50"
+            className="px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-2xl text-xs font-semibold transition inline-flex items-center gap-1.5 shadow-sm disabled:opacity-50 cursor-pointer"
           >
             {importing ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -827,7 +890,7 @@ export default function MasterProductsPage() {
       {/* FEEDBACK BANNER */}
       {feedback && (
         <div
-          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-2xl border text-xs font-medium ${
+          className={`flex items-center justify-between gap-3 px-4 py-3.5 rounded-3xl border text-xs font-medium ${
             feedback.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
               : 'bg-rose-50 border-rose-200 text-rose-800'
@@ -842,8 +905,9 @@ export default function MasterProductsPage() {
             <span className="break-words">{feedback.message}</span>
           </div>
           <button
+            type="button"
             onClick={() => setFeedback(null)}
-            className="text-slate-400 hover:text-slate-700 shrink-0 p-1"
+            className="text-slate-400 hover:text-slate-700 shrink-0 p-1 cursor-pointer"
             aria-label="Tutup notifikasi"
           >
             <X className="w-3.5 h-3.5" />
@@ -854,7 +918,7 @@ export default function MasterProductsPage() {
       {/* FORM TAMBAH PRODUK BARU */}
       <form
         onSubmit={handleAddProduct}
-        className="bg-white p-4 sm:p-6 border border-slate-200/90 rounded-2xl shadow-sm space-y-5"
+        className="bg-white p-4 sm:p-6 border border-slate-200/80 rounded-3xl shadow-sm space-y-5"
       >
         <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
           <Plus className="w-4 h-4 text-blue-600 shrink-0" />
@@ -870,7 +934,7 @@ export default function MasterProductsPage() {
               placeholder="DW-NPP-01"
               value={sku}
               onChange={(e) => setSku(e.target.value)}
-              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 uppercase placeholder:normal-case placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 uppercase placeholder:normal-case placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
             />
           </div>
 
@@ -882,7 +946,7 @@ export default function MasterProductsPage() {
               placeholder="Cat Tembok Oplosan / Thinner A Special"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
             />
           </div>
 
@@ -893,7 +957,7 @@ export default function MasterProductsPage() {
             <select
               value={category}
               onChange={(e) => setCategory(e.target.value)}
-              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
             >
               {CATEGORIES.map((c) => (
                 <option key={c} value={c}>
@@ -910,7 +974,7 @@ export default function MasterProductsPage() {
               placeholder="Eterna / Nippon Paint"
               value={brand}
               onChange={(e) => setBrand(e.target.value)}
-              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
             />
           </div>
 
@@ -925,7 +989,7 @@ export default function MasterProductsPage() {
               placeholder="100000"
               value={price}
               onChange={(e) => setPrice(e.target.value)}
-              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
             />
           </div>
 
@@ -940,7 +1004,7 @@ export default function MasterProductsPage() {
               placeholder="85000"
               value={costPrice}
               onChange={(e) => setCostPrice(e.target.value)}
-              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
             />
           </div>
 
@@ -950,8 +1014,8 @@ export default function MasterProductsPage() {
             </label>
             <select
               value={unit}
-              onChange={(e) => setUnit(e.target.value)}
-              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+              onChange={(e) => handleUnitChange(e.target.value)}
+              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
             >
               {UNITS.map((u) => (
                 <option key={u.value} value={u.value}>
@@ -964,10 +1028,10 @@ export default function MasterProductsPage() {
 
         {/* Input Alokasi Stok Awal, Harga Khusus & Varian Pecahan Per Cabang */}
         {outlets.length > 0 && (
-          <div className="bg-slate-50 border border-slate-200/70 p-3.5 sm:p-4 rounded-xl space-y-3">
+          <div className="bg-slate-50 border border-slate-200/70 p-3.5 sm:p-4 rounded-2xl space-y-3">
             <div>
               <p className="text-xs font-bold text-slate-700">
-                Alokasi Stok Awal, Harga Cabang & Takaran Eceran:
+                Alokasi Stok Awal, Harga Cabang &amp; Takaran Eceran:
               </p>
               <p className="text-[11px] text-slate-400 mt-0.5">
                 {isAddFractionUnit
@@ -983,7 +1047,7 @@ export default function MasterProductsPage() {
                 return (
                   <div
                     key={outlet.id}
-                    className="bg-white border border-slate-200/80 p-3 rounded-xl space-y-2.5"
+                    className="bg-white border border-slate-200/80 p-3.5 rounded-2xl space-y-2.5"
                   >
                     <p className="text-xs font-bold text-slate-800 truncate">{outlet.name}</p>
                     <div className="grid grid-cols-2 gap-2">
@@ -998,7 +1062,7 @@ export default function MasterProductsPage() {
                           placeholder="0"
                           value={initialStocks[outlet.id] || ''}
                           onChange={(e) => handleStockChange(outlet.id, e.target.value)}
-                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-xl text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
                         />
                       </div>
                       <div>
@@ -1011,12 +1075,11 @@ export default function MasterProductsPage() {
                           placeholder="Ikut default"
                           value={initialOutletPrices[outlet.id] || ''}
                           onChange={(e) => handleOutletPriceChange(outlet.id, e.target.value)}
-                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-xl text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
                         />
                       </div>
                     </div>
 
-                    {/* KHUSUS SATUAN KG & LITER: INPUT VARIAN TAKARAN BEBAS */}
                     {isAddFractionUnit && (
                       <div className="pt-2 border-t border-slate-100 space-y-2">
                         <div className="flex items-center justify-between gap-1">
@@ -1027,7 +1090,7 @@ export default function MasterProductsPage() {
                           <button
                             type="button"
                             onClick={() => addVariantRow(setInitialVariants, outlet.id)}
-                            className="text-[10px] font-bold text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 px-2 py-0.5 rounded-md transition"
+                            className="text-[10px] font-bold text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 px-2 py-0.5 rounded-lg transition cursor-pointer"
                           >
                             + Tambah Varian
                           </button>
@@ -1061,7 +1124,7 @@ export default function MasterProductsPage() {
                                       unit
                                     )
                                   }
-                                  className="col-span-4 px-1.5 py-1 border border-slate-200 rounded text-[11px] bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
+                                  className="col-span-4 px-1.5 py-1 border border-slate-200 rounded-lg text-[11px] bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
                                 />
                                 <input
                                   type="number"
@@ -1079,7 +1142,7 @@ export default function MasterProductsPage() {
                                       unit
                                     )
                                   }
-                                  className="col-span-3 px-1.5 py-1 border border-slate-200 rounded text-[11px] bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
+                                  className="col-span-3 px-1.5 py-1 border border-slate-200 rounded-lg text-[11px] bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
                                 />
                                 <input
                                   type="number"
@@ -1096,14 +1159,14 @@ export default function MasterProductsPage() {
                                       unit
                                     )
                                   }
-                                  className="col-span-4 px-1.5 py-1 border border-slate-200 rounded text-[11px] bg-slate-50 text-slate-800 font-semibold focus:outline-none focus:bg-white focus:border-blue-500"
+                                  className="col-span-4 px-1.5 py-1 border border-slate-200 rounded-lg text-[11px] bg-slate-50 text-slate-800 font-semibold focus:outline-none focus:bg-white focus:border-blue-500"
                                 />
                                 <button
                                   type="button"
                                   onClick={() =>
                                     removeVariantRow(setInitialVariants, outlet.id, idx)
                                   }
-                                  className="col-span-1 text-slate-400 hover:text-rose-600 flex justify-center"
+                                  className="col-span-1 text-slate-400 hover:text-rose-600 flex justify-center cursor-pointer"
                                   title="Hapus varian"
                                 >
                                   <X className="w-3.5 h-3.5" />
@@ -1124,7 +1187,7 @@ export default function MasterProductsPage() {
         <button
           type="submit"
           disabled={submitting}
-          className="w-full sm:w-auto px-5 py-2.5 bg-blue-600 text-white rounded-xl text-xs font-semibold hover:bg-blue-500 active:scale-[0.99] transition disabled:opacity-50 shadow-md shadow-blue-600/20 inline-flex items-center justify-center gap-1.5"
+          className="w-full sm:w-auto px-5 py-2.5 bg-blue-600 text-white rounded-2xl text-xs font-semibold hover:bg-blue-500 active:scale-[0.99] transition disabled:opacity-50 shadow-md shadow-blue-600/20 inline-flex items-center justify-center gap-1.5 cursor-pointer"
         >
           {submitting ? (
             <>
@@ -1134,14 +1197,14 @@ export default function MasterProductsPage() {
           ) : (
             <>
               <Plus className="w-3.5 h-3.5" />
-              <span>Simpan Produk & Distribusi Stok</span>
+              <span>Simpan Produk &amp; Distribusi Stok</span>
             </>
           )}
         </button>
       </form>
 
       {/* FILTER & SEARCH BAR KATALOG */}
-      <div className="bg-white border border-slate-200/90 rounded-2xl p-3.5 sm:p-4 shadow-sm flex flex-col sm:flex-row gap-3">
+      <div className="bg-white border border-slate-200/80 rounded-3xl p-3.5 sm:p-4 shadow-sm flex flex-col sm:flex-row gap-3">
         <div className="relative flex-1">
           <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
           <input
@@ -1149,7 +1212,7 @@ export default function MasterProductsPage() {
             placeholder="Cari kode SKU, nama produk, atau merek..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-9 pr-3.5 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+            className="w-full bg-slate-50 border border-slate-200 rounded-2xl pl-9 pr-3.5 py-2.5 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
           />
         </div>
 
@@ -1157,7 +1220,7 @@ export default function MasterProductsPage() {
           aria-label="Filter Kategori"
           value={filterCategory}
           onChange={(e) => setFilterCategory(e.target.value)}
-          className="bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-xs font-semibold text-slate-700 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+          className="bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs font-semibold text-slate-700 focus:outline-none focus:bg-white focus:border-blue-500 transition cursor-pointer"
         >
           <option value="ALL">Semua Kategori</option>
           {CATEGORIES.map((c) => (
@@ -1169,7 +1232,7 @@ export default function MasterProductsPage() {
       </div>
 
       {/* DAFTAR KATALOG MASTER */}
-      <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
+      <div className="bg-white border border-slate-200/80 rounded-3xl shadow-sm overflow-hidden">
         <div className="p-4 sm:px-6 border-b border-slate-100 flex items-center justify-between gap-2">
           <span className="font-bold text-xs sm:text-sm text-slate-800">
             Daftar Master Produk Perusahaan
@@ -1182,7 +1245,7 @@ export default function MasterProductsPage() {
         {loading ? (
           <div className="p-5 space-y-3 animate-pulse">
             {[1, 2, 3, 4].map((n) => (
-              <div key={n} className="h-16 bg-slate-100 rounded-xl" />
+              <div key={n} className="h-16 bg-slate-100 rounded-2xl" />
             ))}
           </div>
         ) : filteredProducts.length === 0 ? (
@@ -1206,10 +1269,10 @@ export default function MasterProductsPage() {
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="font-mono text-[10px] font-semibold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
+                        <span className="font-mono text-[10px] font-semibold text-slate-500 bg-slate-100 px-2 py-0.5 rounded-lg">
                           {p.sku}
                         </span>
-                        <span className="px-2 py-0.5 bg-blue-50 text-blue-700 rounded text-[10px] font-semibold">
+                        <span className="px-2 py-0.5 bg-blue-50 text-blue-700 rounded-lg text-[10px] font-semibold">
                           {p.category || 'Cat & Coating'}
                         </span>
                       </div>
@@ -1223,7 +1286,7 @@ export default function MasterProductsPage() {
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 bg-slate-50 p-2.5 rounded-xl text-[11px]">
+                  <div className="flex items-center justify-between gap-2 bg-slate-50 p-2.5 rounded-2xl text-[11px]">
                     <div>
                       <p className="text-[10px] text-slate-400">Harga Default</p>
                       <p className="font-bold text-slate-900 mt-0.5">
@@ -1240,15 +1303,17 @@ export default function MasterProductsPage() {
 
                   <div className="flex items-center gap-2 pt-0.5">
                     <button
+                      type="button"
                       onClick={() => handleOpenEdit(p)}
-                      className="flex-1 inline-flex items-center justify-center gap-1 py-2 bg-amber-50 text-amber-700 border border-amber-200 rounded-xl font-semibold text-xs hover:bg-amber-100 active:scale-[0.98] transition"
+                      className="flex-1 inline-flex items-center justify-center gap-1 py-2 bg-amber-50 text-amber-700 border border-amber-200 rounded-2xl font-semibold text-xs hover:bg-amber-100 active:scale-[0.98] transition cursor-pointer"
                     >
                       <Pencil className="w-3.5 h-3.5" />
-                      <span>Edit Harga & Stok</span>
+                      <span>Edit Harga &amp; Stok</span>
                     </button>
                     <button
+                      type="button"
                       onClick={() => setConfirmDelete({ id: p.id, name: p.name })}
-                      className="inline-flex items-center justify-center gap-1 px-3.5 py-2 bg-rose-50 text-rose-600 border border-rose-200 rounded-xl font-semibold text-xs hover:bg-rose-100 active:scale-[0.98] transition"
+                      className="inline-flex items-center justify-center gap-1 px-3.5 py-2 bg-rose-50 text-rose-600 border border-rose-200 rounded-2xl font-semibold text-xs hover:bg-rose-100 active:scale-[0.98] transition cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                       <span>Hapus</span>
@@ -1262,7 +1327,7 @@ export default function MasterProductsPage() {
             <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs sm:text-sm">
                 <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase">
+                  <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
                     <th className="py-3.5 px-5">SKU</th>
                     <th className="py-3.5 px-5">Nama Produk</th>
                     <th className="py-3.5 px-5">Kategori</th>
@@ -1285,7 +1350,7 @@ export default function MasterProductsPage() {
                         </span>
                       </td>
                       <td className="py-3.5 px-5 whitespace-nowrap">
-                        <span className="px-2.5 py-1 bg-slate-100 text-slate-700 rounded-md text-[11px] font-semibold border border-slate-200">
+                        <span className="px-2.5 py-1 bg-slate-100 text-slate-700 rounded-xl text-[11px] font-semibold border border-slate-200">
                           {p.category || 'Cat & Coating'}
                         </span>
                       </td>
@@ -1300,15 +1365,17 @@ export default function MasterProductsPage() {
                       </td>
                       <td className="py-3.5 px-5 text-center space-x-1.5 whitespace-nowrap">
                         <button
+                          type="button"
                           onClick={() => handleOpenEdit(p)}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-amber-50 text-amber-700 border border-amber-200 rounded-lg font-semibold text-xs hover:bg-amber-100 transition"
+                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-amber-50 text-amber-700 border border-amber-200 rounded-xl font-semibold text-xs hover:bg-amber-100 transition cursor-pointer"
                         >
                           <Pencil className="w-3 h-3" />
                           <span>Edit</span>
                         </button>
                         <button
+                          type="button"
                           onClick={() => setConfirmDelete({ id: p.id, name: p.name })}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-rose-50 text-rose-600 border border-rose-200 rounded-lg font-semibold text-xs hover:bg-rose-100 transition"
+                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-rose-50 text-rose-600 border border-rose-200 rounded-xl font-semibold text-xs hover:bg-rose-100 transition cursor-pointer"
                         >
                           <Trash2 className="w-3 h-3" />
                           <span>Hapus</span>
@@ -1325,15 +1392,16 @@ export default function MasterProductsPage() {
 
       {/* MODAL EDIT PRODUK */}
       {editingProduct && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 min-[375px]:p-4 z-50">
-          <div className="bg-white rounded-2xl p-4 min-[375px]:p-5 sm:p-6 max-w-4xl w-full space-y-4 shadow-xl max-h-[92dvh] overflow-y-auto border border-slate-200">
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 min-[375px]:p-4 z-50">
+          <div className="bg-white rounded-3xl p-4 min-[375px]:p-5 sm:p-6 max-w-4xl w-full space-y-4 shadow-xl max-h-[92dvh] overflow-y-auto border border-slate-200">
             <div className="flex justify-between items-center border-b border-slate-100 pb-3">
               <h3 className="text-sm font-bold text-slate-900">
-                Edit Master Produk, Harga & Varian Eceran Cabang
+                Edit Master Produk, Harga &amp; Varian Eceran Cabang
               </h3>
               <button
+                type="button"
                 onClick={() => setEditingProduct(null)}
-                className="text-slate-400 hover:text-slate-700 p-1 rounded-lg hover:bg-slate-100 transition"
+                className="text-slate-400 hover:text-slate-700 p-1.5 rounded-xl hover:bg-slate-100 transition cursor-pointer"
                 aria-label="Tutup modal"
               >
                 <X className="w-4 h-4" />
@@ -1350,7 +1418,7 @@ export default function MasterProductsPage() {
                     type="text"
                     value={editSku}
                     onChange={(e) => setEditSku(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 uppercase focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 uppercase focus:outline-none focus:bg-white focus:border-blue-500 transition"
                     required
                   />
                 </div>
@@ -1363,7 +1431,7 @@ export default function MasterProductsPage() {
                     type="text"
                     value={editName}
                     onChange={(e) => setEditName(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
                     required
                   />
                 </div>
@@ -1375,7 +1443,7 @@ export default function MasterProductsPage() {
                   <select
                     value={editCategory}
                     onChange={(e) => setEditCategory(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
                   >
                     {CATEGORIES.map((c) => (
                       <option key={c} value={c}>
@@ -1393,7 +1461,7 @@ export default function MasterProductsPage() {
                     type="text"
                     value={editBrand}
                     onChange={(e) => setEditBrand(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
                   />
                 </div>
 
@@ -1403,8 +1471,8 @@ export default function MasterProductsPage() {
                   </label>
                   <select
                     value={editUnit}
-                    onChange={(e) => setEditUnit(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                    onChange={(e) => handleEditUnitChange(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
                   >
                     {UNITS.map((u) => (
                       <option key={u.value} value={u.value}>
@@ -1423,7 +1491,7 @@ export default function MasterProductsPage() {
                     min="0"
                     value={editPrice}
                     onChange={(e) => setEditPrice(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
                     required
                   />
                 </div>
@@ -1437,7 +1505,7 @@ export default function MasterProductsPage() {
                     min="0"
                     value={editCostPrice}
                     onChange={(e) => setEditCostPrice(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
                     required
                   />
                 </div>
@@ -1445,10 +1513,10 @@ export default function MasterProductsPage() {
 
               {/* Edit Stok, Harga Khusus & Varian Pecahan per Cabang */}
               {outlets.length > 0 && (
-                <div className="bg-slate-50 border border-slate-200/70 p-3.5 sm:p-4 rounded-xl space-y-3">
+                <div className="bg-slate-50 border border-slate-200/70 p-3.5 sm:p-4 rounded-2xl space-y-3">
                   <div>
                     <p className="text-xs font-bold text-slate-700">
-                      Penyesuaian Stok, Harga Jual & Varian Eceran per Cabang:
+                      Penyesuaian Stok, Harga Jual &amp; Varian Eceran per Cabang:
                     </p>
                     <p className="text-[11px] text-slate-400 mt-0.5">
                       {isEditFractionUnit
@@ -1464,7 +1532,7 @@ export default function MasterProductsPage() {
                       return (
                         <div
                           key={outlet.id}
-                          className="bg-white border border-slate-200/80 p-3 rounded-xl space-y-2.5"
+                          className="bg-white border border-slate-200/80 p-3.5 rounded-2xl space-y-2.5"
                         >
                           <p className="text-xs font-bold text-slate-800 truncate">{outlet.name}</p>
                           <div className="grid grid-cols-2 gap-2">
@@ -1478,7 +1546,7 @@ export default function MasterProductsPage() {
                                 min="0"
                                 value={editStocks[outlet.id] ?? 0}
                                 onChange={(e) => handleEditStockChange(outlet.id, e.target.value)}
-                                className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                                className="w-full px-2.5 py-1.5 border border-slate-200 rounded-xl text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
                               />
                             </div>
                             <div>
@@ -1493,12 +1561,11 @@ export default function MasterProductsPage() {
                                 onChange={(e) =>
                                   handleEditOutletPriceChange(outlet.id, e.target.value)
                                 }
-                                className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                                className="w-full px-2.5 py-1.5 border border-slate-200 rounded-xl text-xs bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500 transition"
                               />
                             </div>
                           </div>
 
-                          {/* KHUSUS SATUAN KG & LITER: INPUT VARIAN TAKARAN BEBAS */}
                           {isEditFractionUnit && (
                             <div className="pt-2 border-t border-slate-100 space-y-2">
                               <div className="flex items-center justify-between gap-1">
@@ -1509,7 +1576,7 @@ export default function MasterProductsPage() {
                                 <button
                                   type="button"
                                   onClick={() => addVariantRow(setEditVariants, outlet.id)}
-                                  className="text-[10px] font-bold text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 px-2 py-0.5 rounded-md transition"
+                                  className="text-[10px] font-bold text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 px-2 py-0.5 rounded-lg transition cursor-pointer"
                                 >
                                   + Tambah Varian
                                 </button>
@@ -1543,7 +1610,7 @@ export default function MasterProductsPage() {
                                             editUnit
                                           )
                                         }
-                                        className="col-span-4 px-1.5 py-1 border border-slate-200 rounded text-[11px] bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
+                                        className="col-span-4 px-1.5 py-1 border border-slate-200 rounded-lg text-[11px] bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
                                       />
                                       <input
                                         type="number"
@@ -1561,7 +1628,7 @@ export default function MasterProductsPage() {
                                             editUnit
                                           )
                                         }
-                                        className="col-span-3 px-1.5 py-1 border border-slate-200 rounded text-[11px] bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
+                                        className="col-span-3 px-1.5 py-1 border border-slate-200 rounded-lg text-[11px] bg-slate-50 text-slate-800 focus:outline-none focus:bg-white focus:border-blue-500"
                                       />
                                       <input
                                         type="number"
@@ -1578,14 +1645,14 @@ export default function MasterProductsPage() {
                                             editUnit
                                           )
                                         }
-                                        className="col-span-4 px-1.5 py-1 border border-slate-200 rounded text-[11px] bg-slate-50 text-slate-800 font-semibold focus:outline-none focus:bg-white focus:border-blue-500"
+                                        className="col-span-4 px-1.5 py-1 border border-slate-200 rounded-lg text-[11px] bg-slate-50 text-slate-800 font-semibold focus:outline-none focus:bg-white focus:border-blue-500"
                                       />
                                       <button
                                         type="button"
                                         onClick={() =>
                                           removeVariantRow(setEditVariants, outlet.id, idx)
                                         }
-                                        className="col-span-1 text-slate-400 hover:text-rose-600 flex justify-center"
+                                        className="col-span-1 text-slate-400 hover:text-rose-600 flex justify-center cursor-pointer"
                                         title="Hapus varian"
                                       >
                                         <X className="w-3.5 h-3.5" />
@@ -1607,7 +1674,7 @@ export default function MasterProductsPage() {
                 <button
                   type="submit"
                   disabled={updating}
-                  className="flex-1 py-2.5 bg-blue-600 text-white rounded-xl text-xs font-semibold hover:bg-blue-500 active:scale-[0.99] transition shadow-md shadow-blue-600/20 disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                  className="flex-1 py-2.5 bg-blue-600 text-white rounded-2xl text-xs font-semibold hover:bg-blue-500 active:scale-[0.99] transition shadow-md shadow-blue-600/20 disabled:opacity-50 inline-flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   {updating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>{updating ? 'Menyimpan...' : 'Simpan Perubahan'}</span>
@@ -1615,7 +1682,7 @@ export default function MasterProductsPage() {
                 <button
                   type="button"
                   onClick={() => setEditingProduct(null)}
-                  className="px-4 py-2.5 bg-slate-100 text-slate-600 rounded-xl text-xs font-semibold hover:bg-slate-200 transition"
+                  className="px-4 py-2.5 bg-slate-100 text-slate-600 rounded-2xl text-xs font-semibold hover:bg-slate-200 transition cursor-pointer"
                 >
                   Batal
                 </button>
@@ -1627,10 +1694,10 @@ export default function MasterProductsPage() {
 
       {/* MODAL KONFIRMASI HAPUS PRODUK */}
       {confirmDelete && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 min-[375px]:p-4 z-50">
-          <div className="bg-white rounded-2xl p-4 min-[375px]:p-5 sm:p-6 max-w-sm w-full space-y-4 shadow-xl border border-slate-200">
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 min-[375px]:p-4 z-50">
+          <div className="bg-white rounded-3xl p-4 min-[375px]:p-5 sm:p-6 max-w-sm w-full space-y-4 shadow-xl border border-slate-200">
             <div className="flex items-start gap-3">
-              <div className="w-9 h-9 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+              <div className="w-9 h-9 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
                 <AlertTriangle className="w-5 h-5" />
               </div>
               <div className="min-w-0">
@@ -1647,7 +1714,7 @@ export default function MasterProductsPage() {
                 type="button"
                 onClick={executeDeleteProduct}
                 disabled={deletingId === confirmDelete.id}
-                className="flex-1 py-2.5 bg-rose-600 hover:bg-rose-500 active:scale-[0.99] text-white rounded-xl text-xs font-semibold transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                className="flex-1 py-2.5 bg-rose-600 hover:bg-rose-500 active:scale-[0.99] text-white rounded-2xl text-xs font-semibold transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 {deletingId === confirmDelete.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 <span>{deletingId === confirmDelete.id ? 'Menghapus...' : 'Ya, Hapus Produk'}</span>
@@ -1656,7 +1723,7 @@ export default function MasterProductsPage() {
                 type="button"
                 onClick={() => setConfirmDelete(null)}
                 disabled={deletingId === confirmDelete.id}
-                className="px-4 py-2.5 bg-slate-100 text-slate-600 rounded-xl text-xs font-semibold hover:bg-slate-200 transition"
+                className="px-4 py-2.5 bg-slate-100 text-slate-600 rounded-2xl text-xs font-semibold hover:bg-slate-200 transition cursor-pointer"
               >
                 Batal
               </button>

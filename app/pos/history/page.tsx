@@ -14,13 +14,10 @@ import {
   FileText,
   User,
   Calendar,
-  Loader2,
-  AlertCircle,
   Fuel,
   Vault,
-  Banknote,
-  QrCode,
-  CreditCard,
+  HandCoins,
+  Radio,
 } from 'lucide-react'
 
 interface SaleRecord {
@@ -38,6 +35,7 @@ interface SaleRecord {
   customer_name?: string | null
   customer_phone?: string | null
   created_at: string
+  updated_at?: string | null
   users: { name: string } | null
   transaction_items: {
     id: string
@@ -68,8 +66,10 @@ interface CashierShiftRecord {
   users?: { name: string } | null
 }
 
+type BonStatusKey = 'unpaid' | 'installment' | 'paid'
+
 export default function SalesHistoryPage() {
-  const [activeTab, setActiveTab] = useState<'sales' | 'expenses' | 'shifts'>('sales')
+  const [activeTab, setActiveTab] = useState<'sales' | 'bon' | 'expenses' | 'shifts'>('sales')
   const [sales, setSales] = useState<SaleRecord[]>([])
   const [expenses, setExpenses] = useState<OperationalExpenseRecord[]>([])
   const [shifts, setShifts] = useState<CashierShiftRecord[]>([])
@@ -78,43 +78,47 @@ export default function SalesHistoryPage() {
   const [selectedSale, setSelectedSale] = useState<SaleRecord | null>(null)
   const [outletName, setOutletName] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | 'paid' | 'unpaid'>('all')
+  const [dateFilter, setDateFilter] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
 
-  // Pelunasan bon
-  const [settlingId, setSettlingId] = useState<string | null>(null)
-  const [confirmSettleSale, setConfirmSettleSale] = useState<SaleRecord | null>(null)
-  const [settleMethod, setSettleMethod] = useState<'cash' | 'qris' | 'transfer'>('cash')
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
-    null
-  )
+  const getUserScope = useCallback(async () => {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession()
+    if (!session) return null
 
-  const showFeedback = (type: 'success' | 'error', message: string) => {
-    setFeedback({ type, message })
-    setTimeout(() => {
-      setFeedback((prev) => (prev?.message === message ? null : prev))
-    }, 4500)
-  }
+    const { data: byId } = await supabase
+      .from('users')
+      .select('company_id, outlet_id, outlets(name)')
+      .eq('id', session.user.id)
+      .maybeSingle()
 
-  const fetchHistory = useCallback(async (isManual = false) => {
-    if (isManual) setRefreshing(true)
-    else setLoading(true)
+    if (byId) return byId
 
-    try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession()
-      if (!session) return
-
-      const { data: userData } = await supabase
+    if (session.user.email) {
+      const { data: byEmail } = await supabase
         .from('users')
-        .select('outlet_id, outlets(name)')
+        .select('company_id, outlet_id, outlets(name)')
         .eq('email', session.user.email)
-        .single()
+        .maybeSingle()
+      return byEmail
+    }
 
-      if (userData) {
+    return null
+  }, [])
+
+  const fetchHistory = useCallback(
+    async (isManual = false, silent = false) => {
+      if (isManual) setRefreshing(true)
+      else if (!silent) setLoading(true)
+
+      try {
+        const userData = await getUserScope()
+        if (!userData) return
+
+        const activeCompanyId = userData.company_id || null
         setOutletName((userData.outlets as any)?.name || 'Semua Cabang')
 
-        // 1. Ambil Riwayat Penjualan
         let salesQuery = supabase
           .from('transactions')
           .select(`
@@ -143,35 +147,17 @@ export default function SalesHistoryPage() {
           `)
           .order('created_at', { ascending: false })
 
-        if (userData.outlet_id) {
-          salesQuery = salesQuery.eq('outlet_id', userData.outlet_id)
-        }
+        if (activeCompanyId) salesQuery = salesQuery.eq('company_id', activeCompanyId)
+        if (userData.outlet_id) salesQuery = salesQuery.eq('outlet_id', userData.outlet_id)
 
-        const { data: salesData, error: salesErr } = await salesQuery
-        if (salesErr) throw salesErr
-        if (salesData) {
-          const list = salesData as unknown as SaleRecord[]
-          setSales(list)
-          setSelectedSale((prev) => (prev ? list.find((s) => s.id === prev.id) || null : null))
-        }
-
-        // 2. Ambil Riwayat Kas Operasional
         let expQuery = supabase
           .from('operational_expenses')
           .select('id, category, description, amount, created_at, users(name)')
           .order('created_at', { ascending: false })
 
-        if (userData.outlet_id) {
-          expQuery = expQuery.eq('outlet_id', userData.outlet_id)
-        }
+        if (activeCompanyId) expQuery = expQuery.eq('company_id', activeCompanyId)
+        if (userData.outlet_id) expQuery = expQuery.eq('outlet_id', userData.outlet_id)
 
-        const { data: expData, error: expErr } = await expQuery
-        if (expErr) throw expErr
-        if (expData) {
-          setExpenses(expData as unknown as OperationalExpenseRecord[])
-        }
-
-        // 3. Ambil Riwayat Buka / Tutup Shift Kasir
         let shiftQuery = supabase
           .from('cashier_shifts')
           .select(
@@ -179,98 +165,206 @@ export default function SalesHistoryPage() {
           )
           .order('start_time', { ascending: false })
 
-        if (userData.outlet_id) {
-          shiftQuery = shiftQuery.eq('outlet_id', userData.outlet_id)
-        }
+        if (userData.outlet_id) shiftQuery = shiftQuery.eq('outlet_id', userData.outlet_id)
 
-        const { data: shiftData, error: shiftErr } = await shiftQuery
-        if (shiftErr) throw shiftErr
-        if (shiftData) {
-          setShifts(shiftData as unknown as CashierShiftRecord[])
+        const [salesRes, expRes, shiftRes] = await Promise.all([
+          salesQuery,
+          expQuery,
+          shiftQuery,
+        ])
+
+        if (salesRes.error) throw salesRes.error
+        if (expRes.error) throw expRes.error
+        if (shiftRes.error) throw shiftRes.error
+
+        if (salesRes.data) {
+          const list = salesRes.data as unknown as SaleRecord[]
+          setSales(list)
+          setSelectedSale((prev) => (prev ? list.find((s) => s.id === prev.id) || null : null))
         }
+        if (expRes.data) {
+          setExpenses(expRes.data as unknown as OperationalExpenseRecord[])
+        }
+        if (shiftRes.data) {
+          setShifts(shiftRes.data as unknown as CashierShiftRecord[])
+        }
+      } catch (err) {
+        console.error('Gagal mengambil riwayat transaksi:', err)
+      } finally {
+        setLoading(false)
+        setRefreshing(false)
       }
-    } catch (err) {
-      console.error('Gagal mengambil riwayat transaksi:', err)
-    } finally {
-      setLoading(false)
-      setRefreshing(false)
-    }
-  }, [])
+    },
+    [getUserScope]
+  )
 
   useEffect(() => {
     fetchHistory()
-  }, [fetchHistory])
 
-  const openSettleModal = (sale: SaleRecord) => {
-    setSettleMethod('cash')
-    setConfirmSettleSale(sale)
-  }
+    let channel: ReturnType<typeof supabase.channel> | null = null
+    let isMounted = true
 
-  const handleMarkAsPaid = async () => {
-    if (!confirmSettleSale) return
-    const target = confirmSettleSale
+    const setupRealtime = async () => {
+      const scope = await getUserScope()
+      if (!isMounted || !scope) return
 
-    try {
-      setSettlingId(target.id)
-      const { data, error } = await supabase
-        .from('transactions')
-        .update({
-          payment_status: 'paid',
-          payment_method: settleMethod,
-          remaining_debt: 0,
-        })
-        .eq('id', target.id)
-        .select()
+      const outletFilter = scope.outlet_id ? `outlet_id=eq.${scope.outlet_id}` : undefined
 
-      if (error) throw error
-
-      if (!data || data.length === 0) {
-        throw new Error(
-          'Gagal memperbarui status. Pastikan izin RLS pada tabel transactions memperbolehkan UPDATE.'
+      channel = supabase
+        .channel(`pos-history-realtime-${scope.outlet_id || 'all'}`)
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'transactions', filter: outletFilter },
+          () => {
+            fetchHistory(false, true)
+          }
         )
-      }
-
-      showFeedback(
-        'success',
-        `Tagihan Bon ${target.invoice_no} (${target.customer_name || 'Pelanggan'}) telah ditandai LUNAS via ${settleMethod.toUpperCase()}.`
-      )
-      setConfirmSettleSale(null)
-      await fetchHistory(true)
-    } catch (err: any) {
-      showFeedback('error', `Gagal memperbarui status bon: ${err.message || 'Terjadi kesalahan'}`)
-      setConfirmSettleSale(null)
-    } finally {
-      setSettlingId(null)
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'operational_expenses', filter: outletFilter },
+          () => {
+            fetchHistory(false, true)
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'cashier_shifts', filter: outletFilter },
+          () => {
+            fetchHistory(false, true)
+          }
+        )
+        .subscribe()
     }
+
+    setupRealtime()
+
+    const handleSync = () => {
+      if (document.visibilityState === 'visible') {
+        fetchHistory(false, true)
+      }
+    }
+
+    window.addEventListener('focus', handleSync)
+    document.addEventListener('visibilitychange', handleSync)
+
+    return () => {
+      isMounted = false
+      window.removeEventListener('focus', handleSync)
+      document.removeEventListener('visibilitychange', handleSync)
+      if (channel) {
+        supabase.removeChannel(channel)
+      }
+    }
+  }, [fetchHistory, getUserScope])
+
+  const getLocalDateKey = (isoDate: string) => {
+    const d = new Date(isoDate)
+    if (Number.isNaN(d.getTime())) return ''
+    const year = d.getFullYear()
+    const month = String(d.getMonth() + 1).padStart(2, '0')
+    const day = String(d.getDate()).padStart(2, '0')
+    return `${year}-${month}-${day}`
   }
+
+  const matchesDateFilter = (isoDate: string) => {
+    if (!dateFilter) return true
+    return getLocalDateKey(isoDate) === dateFilter
+  }
+
+  const getBonRemaining = (s: SaleRecord) => {
+    if (s.remaining_debt !== null && s.remaining_debt !== undefined) {
+      return Math.max(0, Number(s.remaining_debt))
+    }
+    return s.payment_status === 'unpaid' ? Math.max(0, Number(s.total_amount || 0)) : 0
+  }
+
+  const getBonPaidAmount = (s: SaleRecord) => {
+    const sisa = getBonRemaining(s)
+    const total = Math.max(0, Number(s.total_amount || 0))
+    if (s.paid_amount !== null && s.paid_amount !== undefined) {
+      const explicitPaid = Math.max(0, Number(s.paid_amount))
+      if (explicitPaid > 0) return Math.min(total, explicitPaid)
+    }
+    if (s.payment_status === 'paid' && sisa === 0) {
+      return total
+    }
+    return Math.max(0, total - sisa)
+  }
+
+  const getBonStatusKey = (s: SaleRecord): BonStatusKey => {
+    const sisa = getBonRemaining(s)
+    const sudahBayar = getBonPaidAmount(s)
+    if (s.payment_status === 'paid' && sisa === 0) return 'paid'
+    if (sudahBayar > 0 && sisa > 0) return 'installment'
+    return 'unpaid'
+  }
+
+  const isBonRelated = (s: SaleRecord) => {
+    const sisa = getBonRemaining(s)
+    const sudahBayar = getBonPaidAmount(s)
+    return (
+      s.payment_status === 'unpaid' ||
+      s.payment_method === 'piutang' ||
+      sisa > 0 ||
+      (s.payment_status === 'paid' && sudahBayar > 0 && String(s.invoice_no || '').startsWith('INV-'))
+    )
+  }
+
+  const bonRecords = sales.filter(isBonRelated)
 
   const filteredSales = sales.filter((s) => {
-    const matchStatus = statusFilter === 'all' || s.payment_status === statusFilter
-    const q = searchQuery.toLowerCase()
+    const isTrulyPaid = s.payment_status === 'paid' && getBonRemaining(s) === 0
+    const matchStatus =
+      statusFilter === 'all' ||
+      (statusFilter === 'paid' && isTrulyPaid) ||
+      (statusFilter === 'unpaid' && !isTrulyPaid)
+
+    const matchDate = matchesDateFilter(s.created_at)
+    const q = searchQuery.toLowerCase().trim()
     const matchQuery =
       !q ||
       (s.invoice_no || '').toLowerCase().includes(q) ||
       (s.customer_name || '').toLowerCase().includes(q) ||
       (s.payment_method || '').toLowerCase().includes(q)
-    return matchStatus && matchQuery
+    return matchStatus && matchDate && matchQuery
   })
 
-  const filteredExpenses = expenses.filter((exp) => {
-    const q = searchQuery.toLowerCase()
-    return (
+  const filteredBon = bonRecords.filter((s) => {
+    const matchDate = matchesDateFilter(s.created_at)
+    const q = searchQuery.toLowerCase().trim()
+    const matchQuery =
       !q ||
-      (exp.category || '').toLowerCase().includes(q) ||
-      (exp.description || '').toLowerCase().includes(q) ||
-      (exp.users?.name || '').toLowerCase().includes(q)
+      (s.invoice_no || '').toLowerCase().includes(q) ||
+      (s.customer_name || '').toLowerCase().includes(q) ||
+      (s.customer_phone || '').toLowerCase().includes(q) ||
+      (s.payment_method || '').toLowerCase().includes(q)
+
+    return matchDate && matchQuery
+  })
+
+  const totalUnpaidBon = filteredBon.reduce((sum, s) => sum + getBonRemaining(s), 0)
+
+  const filteredExpenses = expenses.filter((exp) => {
+    const matchDate = matchesDateFilter(exp.created_at)
+    const q = searchQuery.toLowerCase().trim()
+    return (
+      matchDate &&
+      (!q ||
+        (exp.category || '').toLowerCase().includes(q) ||
+        (exp.description || '').toLowerCase().includes(q) ||
+        (exp.users?.name || '').toLowerCase().includes(q))
     )
   })
 
   const filteredShifts = shifts.filter((sh) => {
-    const q = searchQuery.toLowerCase()
+    const matchDate =
+      matchesDateFilter(sh.start_time) || (sh.end_time ? matchesDateFilter(sh.end_time) : false)
+    const q = searchQuery.toLowerCase().trim()
     return (
-      !q ||
-      (sh.users?.name || '').toLowerCase().includes(q) ||
-      (sh.status || '').toLowerCase().includes(q)
+      matchDate &&
+      (!q ||
+        (sh.users?.name || '').toLowerCase().includes(q) ||
+        (sh.status || '').toLowerCase().includes(q))
     )
   })
 
@@ -285,32 +379,26 @@ export default function SalesHistoryPage() {
       sale.subtotal_amount !== null && sale.subtotal_amount !== undefined
         ? Number(sale.subtotal_amount)
         : Number(sale.total_amount) + discount
-    const paidAmt = Number(sale.paid_amount || 0)
+    const paidAmt = getBonPaidAmount(sale)
     const changeAmt = Number(sale.change_amount || 0)
-    const sisaHutang =
-      sale.payment_status === 'unpaid'
-        ? Number(
-            sale.remaining_debt !== null && sale.remaining_debt !== undefined
-              ? sale.remaining_debt
-              : sale.total_amount
-          )
-        : 0
+    const sisaHutang = getBonRemaining(sale)
+    const isTrulyPaid = sale.payment_status === 'paid' && sisaHutang === 0
 
     return (
       <div className="space-y-4 text-xs">
-        <div className="bg-slate-50 border border-slate-200/80 p-3.5 rounded-xl space-y-1.5">
+        <div className="bg-slate-50 border border-slate-200/80 p-3.5 rounded-2xl space-y-1.5">
           <div className="flex items-center justify-between gap-2">
             <p className="font-mono font-bold text-slate-900">
               {sale.invoice_no || sale.id.slice(0, 8)}
             </p>
             <span
               className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                sale.payment_status === 'paid'
+                isTrulyPaid
                   ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                   : 'bg-amber-50 text-amber-700 border border-amber-200'
               }`}
             >
-              {sale.payment_status === 'paid' ? 'LUNAS' : 'BON'}
+              {isTrulyPaid ? 'LUNAS' : paidAmt > 0 ? 'BON (CICILAN)' : 'BON'}
             </span>
           </div>
           <p className="text-slate-500">
@@ -370,9 +458,9 @@ export default function SalesHistoryPage() {
             </span>
           </div>
 
-          {sale.payment_status === 'paid' && paidAmt > 0 && (
-            <div className="flex justify-between items-center text-xs text-slate-500">
-              <span>Dibayar:</span>
+          {paidAmt > 0 && (
+            <div className="flex justify-between items-center text-xs text-emerald-700 font-semibold">
+              <span>Sudah Dibayar:</span>
               <span>Rp {paidAmt.toLocaleString('id-ID')}</span>
             </div>
           )}
@@ -386,30 +474,19 @@ export default function SalesHistoryPage() {
             </div>
           )}
 
-          {sale.payment_status === 'unpaid' && (
-            <div className="flex justify-between items-center text-xs font-bold text-amber-700 bg-amber-50 px-2.5 py-1.5 rounded-lg border border-amber-200">
+          {sisaHutang > 0 && (
+            <div className="flex justify-between items-center text-xs font-bold text-amber-700 bg-amber-50 px-2.5 py-1.5 rounded-xl border border-amber-200">
               <span>Sisa Hutang Nota Ini:</span>
               <span>Rp {sisaHutang.toLocaleString('id-ID')}</span>
             </div>
           )}
         </div>
 
-        <div className="space-y-2 pt-1">
-          {sale.payment_status === 'unpaid' && (
-            <button
-              type="button"
-              onClick={() => openSettleModal(sale)}
-              className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition inline-flex items-center justify-center gap-1.5 shadow-sm shadow-emerald-600/20"
-            >
-              <CheckCircle2 className="w-4 h-4" />
-              <span>Tandai Nota Ini Lunas</span>
-            </button>
-          )}
-
+        <div className="pt-1">
           <button
             type="button"
             onClick={() => window.print()}
-            className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold transition inline-flex items-center justify-center gap-1.5"
+            className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-2xl text-xs font-semibold transition inline-flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <Printer className="w-4 h-4" />
             <span>Cetak Ulang Struk</span>
@@ -420,158 +497,183 @@ export default function SalesHistoryPage() {
   }
 
   return (
-    <div className="p-3 min-[375px]:p-4 sm:p-6 lg:p-8 pb-24 md:pb-8 max-w-7xl mx-auto space-y-5 sm:space-y-6">
-      {/* HEADER & FILTER */}
-      <div className="bg-white p-4 min-[375px]:p-5 sm:p-6 rounded-2xl border border-slate-200/90 shadow-sm space-y-4">
+    <div className="p-3 min-[375px]:p-4 sm:p-6 lg:p-8 pb-24 md:pb-8 max-w-7xl mx-auto space-y-5">
+      {/* HEADER & KONTROL SERAGAM */}
+      <div className="bg-white p-4 min-[375px]:p-5 sm:p-6 rounded-3xl border border-slate-200/80 shadow-sm space-y-4">
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
           <div className="min-w-0">
             <h1 className="text-lg min-[375px]:text-xl sm:text-2xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
               <Receipt className="w-5 h-5 sm:w-6 sm:h-6 text-blue-600 shrink-0" />
-              <span>Riwayat Transaksi, Kas & Shift</span>
+              <span>Riwayat Transaksi, Bon, Kas &amp; Shift</span>
             </h1>
-            <p className="text-[11px] sm:text-xs text-slate-500 mt-1 flex items-center gap-1.5">
-              <span>Cabang:</span>
-              <span className="inline-flex items-center gap-1 font-semibold text-blue-600">
-                <MapPin className="w-3.5 h-3.5 shrink-0" />
-                <span>{outletName || '...'}</span>
+            <p className="text-[11px] sm:text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1">
+                <span>Cabang:</span>
+                <span className="inline-flex items-center gap-1 font-semibold text-blue-600">
+                  <MapPin className="w-3.5 h-3.5 shrink-0" />
+                  <span>{outletName || '...'}</span>
+                </span>
+              </span>
+              <span className="text-slate-300">•</span>
+              <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+                <Radio className="w-3 h-3 text-emerald-500 animate-pulse shrink-0" />
+                <span>Realtime Aktif</span>
               </span>
             </p>
           </div>
 
           <button
+            type="button"
             onClick={() => fetchHistory(true)}
             disabled={refreshing || loading}
-            className="w-full sm:w-auto px-3.5 py-2 bg-slate-100 hover:bg-slate-200 active:scale-[0.98] text-slate-700 rounded-xl text-xs font-semibold transition inline-flex items-center justify-center gap-1.5 disabled:opacity-50 shrink-0"
+            className="w-full sm:w-auto px-3.5 py-2 bg-slate-100 hover:bg-slate-200 active:scale-[0.98] text-slate-700 rounded-2xl text-xs font-semibold transition inline-flex items-center justify-center gap-1.5 disabled:opacity-50 shrink-0 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
             <span>{refreshing ? 'Memuat...' : 'Refresh'}</span>
           </button>
         </div>
 
-        {/* Switcher Tab Penjualan vs Kas Operasional vs Riwayat Shift */}
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
-          <div className="grid grid-cols-3 sm:inline-flex bg-slate-100 p-1 rounded-xl text-xs font-bold gap-1 w-full sm:w-auto">
+        {/* BARIS TABS + FILTER SERAGAM (TINGGI & UKURAN KONSISTEN DI SEMUA TAB) */}
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pt-3 border-t border-slate-100">
+          <div className="grid grid-cols-2 sm:grid-cols-4 bg-slate-100 p-1 rounded-2xl text-xs font-bold gap-1 w-full xl:w-auto shrink-0">
             <button
               type="button"
               onClick={() => setActiveTab('sales')}
-              className={`px-3 sm:px-4 py-2 rounded-lg transition inline-flex items-center justify-center gap-1.5 ${
+              className={`h-9 px-3 rounded-xl transition inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
                 activeTab === 'sales'
-                  ? 'bg-white text-blue-600 shadow-xs'
+                  ? 'bg-white text-blue-600 shadow-2xs'
                   : 'text-slate-500 hover:text-slate-800'
               }`}
             >
               <Receipt className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">Penjualan ({sales.length})</span>
+              <span>Penjualan ({sales.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('bon')}
+              className={`h-9 px-3 rounded-xl transition inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                activeTab === 'bon'
+                  ? 'bg-white text-orange-600 shadow-2xs'
+                  : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <HandCoins className="w-3.5 h-3.5 shrink-0" />
+              <span>History Bon ({bonRecords.length})</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('expenses')}
-              className={`px-3 sm:px-4 py-2 rounded-lg transition inline-flex items-center justify-center gap-1.5 ${
+              className={`h-9 px-3 rounded-xl transition inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
                 activeTab === 'expenses'
-                  ? 'bg-white text-amber-700 shadow-xs'
+                  ? 'bg-white text-amber-700 shadow-2xs'
                   : 'text-slate-500 hover:text-slate-800'
               }`}
             >
               <Fuel className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">Kas Keluar ({expenses.length})</span>
+              <span>Kas Keluar ({expenses.length})</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('shifts')}
-              className={`px-3 sm:px-4 py-2 rounded-lg transition inline-flex items-center justify-center gap-1.5 ${
+              className={`h-9 px-3 rounded-xl transition inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
                 activeTab === 'shifts'
-                  ? 'bg-white text-indigo-600 shadow-xs'
+                  ? 'bg-white text-indigo-600 shadow-2xs'
                   : 'text-slate-500 hover:text-slate-800'
               }`}
             >
               <Vault className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">Shift ({shifts.length})</span>
+              <span>Shift ({shifts.length})</span>
             </button>
           </div>
 
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full sm:w-auto">
-            <div className="relative flex-1 sm:w-64">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full xl:w-auto">
+            <div className="relative flex-1 sm:w-56">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 placeholder={
                   activeTab === 'sales'
                     ? 'Cari invoice atau pelanggan...'
+                    : activeTab === 'bon'
+                    ? 'Cari nama pengutang / invoice...'
                     : activeTab === 'expenses'
-                    ? 'Cari kategori atau keterangan kas...'
-                    : 'Cari nama kasir atau status shift...'
+                    ? 'Cari kategori atau keterangan...'
+                    : 'Cari kasir atau status shift...'
                 }
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+                className="w-full h-9 pl-9 pr-8 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 transition"
               />
               {searchQuery && (
                 <button
                   type="button"
                   onClick={() => setSearchQuery('')}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                  aria-label="Hapus pencarian"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
 
-            {activeTab === 'sales' && (
-              <div className="grid grid-cols-3 sm:inline-flex bg-slate-100 p-1 rounded-xl text-xs font-semibold gap-1">
-                {(['all', 'paid', 'unpaid'] as const).map((st) => (
+            <div className="flex items-center gap-1.5 h-9">
+              <input
+                type="date"
+                value={dateFilter}
+                onChange={(e) => setDateFilter(e.target.value)}
+                aria-label="Cari berdasarkan tanggal"
+                className="w-full sm:w-auto h-9 px-3 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 focus:outline-none focus:bg-white focus:border-blue-500 transition"
+              />
+              {dateFilter && (
+                <button
+                  type="button"
+                  onClick={() => setDateFilter('')}
+                  className="h-9 px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl text-xs font-semibold transition cursor-pointer shrink-0"
+                  title="Tampilkan semua tanggal"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+
+            {/* Slot filter status berdimensi tetap agar lebar & tinggi header antar-tab stabil */}
+            <div className="grid grid-cols-3 sm:inline-flex bg-slate-100 p-1 rounded-xl text-xs font-semibold gap-1 h-9 shrink-0">
+              {activeTab === 'sales' ? (
+                (['all', 'paid', 'unpaid'] as const).map((st) => (
                   <button
                     key={st}
+                    type="button"
                     onClick={() => setStatusFilter(st)}
-                    className={`px-3 py-1.5 rounded-lg transition text-center ${
+                    className={`px-3 h-full rounded-lg transition text-center cursor-pointer inline-flex items-center justify-center ${
                       statusFilter === st
-                        ? 'bg-white text-slate-900 shadow-xs'
+                        ? 'bg-white text-slate-900 shadow-2xs'
                         : 'text-slate-500 hover:text-slate-800'
                     }`}
                   >
                     {st === 'all' ? 'Semua' : st === 'paid' ? 'Lunas' : 'Bon'}
                   </button>
-                ))}
-              </div>
-            )}
+                ))
+              ) : (
+                <div className="col-span-3 px-3 h-full inline-flex items-center justify-center text-[11px] font-semibold text-slate-500">
+                  {activeTab === 'bon'
+                    ? 'Semua Catatan Bon'
+                    : activeTab === 'expenses'
+                    ? 'Kas Operasional'
+                    : 'Log Laci Kasir'}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </div>
 
-      {/* FEEDBACK BANNER */}
-      {feedback && (
-        <div
-          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-2xl border text-xs font-medium ${
-            feedback.type === 'success'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-              : 'bg-rose-50 border-rose-200 text-rose-800'
-          }`}
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            {feedback.type === 'success' ? (
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            ) : (
-              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-            )}
-            <span className="break-words">{feedback.message}</span>
-          </div>
-          <button
-            onClick={() => setFeedback(null)}
-            className="text-slate-400 hover:text-slate-700 shrink-0 p-1"
-            aria-label="Tutup notifikasi"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
-
-      {/* KONTEN TAB 1: RIWAYAT PENJUALAN */}
+      {/* TAB 1: RIWAYAT PENJUALAN */}
       {activeTab === 'sales' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 sm:gap-6">
-          {/* DAFTAR INVOICE (KIRI) */}
-          <div className="lg:col-span-2 bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
-            <div className="p-4 sm:px-6 border-b border-slate-100 flex items-center justify-between">
+          <div className="lg:col-span-2 bg-white border border-slate-200/80 rounded-3xl shadow-sm overflow-hidden">
+            <div className="p-4 sm:px-6 border-b border-slate-100 flex items-center justify-between gap-2 min-h-[52px]">
               <span className="font-bold text-xs sm:text-sm text-slate-800">Daftar Invoice</span>
-              <span className="text-[11px] font-semibold text-slate-400">
+              <span className="text-[11px] font-semibold text-slate-500 bg-slate-100 px-3 py-1 rounded-full">
                 {filteredSales.length} transaksi
               </span>
             </div>
@@ -579,7 +681,7 @@ export default function SalesHistoryPage() {
             {loading ? (
               <div className="p-5 space-y-3 animate-pulse">
                 {[1, 2, 3, 4].map((n) => (
-                  <div key={n} className="h-16 bg-slate-100 rounded-xl" />
+                  <div key={n} className="h-16 bg-slate-100 rounded-2xl" />
                 ))}
               </div>
             ) : filteredSales.length === 0 ? (
@@ -589,17 +691,18 @@ export default function SalesHistoryPage() {
                   Tidak ada transaksi yang sesuai
                 </p>
                 <p className="text-[11px] text-slate-400">
-                  Coba ubah filter status atau kata kunci pencarian invoice.
+                  Coba ubah filter tanggal, status, atau kata kunci pencarian invoice.
                 </p>
               </div>
             ) : (
               <>
-                {/* TAMPILAN MOBILE (< 768px): CARD LIST */}
                 <div className="md:hidden divide-y divide-slate-100">
                   {filteredSales.map((sale) => {
                     const isSelected = selectedSale?.id === sale.id
                     const discount = Number(sale.discount_amount || 0)
                     const changeAmt = Number(sale.change_amount || 0)
+                    const sisaBon = getBonRemaining(sale)
+                    const isTrulyPaid = sale.payment_status === 'paid' && sisaBon === 0
                     return (
                       <div
                         key={sale.id}
@@ -621,7 +724,7 @@ export default function SalesHistoryPage() {
                             </p>
                           </div>
 
-                          {sale.payment_status === 'paid' ? (
+                          {isTrulyPaid ? (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-50 text-emerald-700 border border-emerald-200 inline-flex items-center gap-1 shrink-0">
                               <CheckCircle2 className="w-3 h-3" /> Lunas
                             </span>
@@ -634,11 +737,11 @@ export default function SalesHistoryPage() {
 
                         <div className="flex items-center justify-between gap-2 pt-1">
                           <div className="flex items-center gap-2 text-[11px] text-slate-400 flex-wrap">
-                            <span className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded font-semibold uppercase text-[10px]">
+                            <span className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded-lg font-semibold uppercase text-[10px]">
                               {sale.payment_method}
                             </span>
                             {changeAmt > 0 && sale.change_method === 'transfer' && (
-                              <span className="px-1.5 py-0.5 bg-indigo-50 text-indigo-700 rounded text-[10px] font-semibold">
+                              <span className="px-1.5 py-0.5 bg-indigo-50 text-indigo-700 rounded-lg text-[10px] font-semibold">
                                 Kembali TF
                               </span>
                             )}
@@ -669,11 +772,10 @@ export default function SalesHistoryPage() {
                   })}
                 </div>
 
-                {/* TAMPILAN DESKTOP / TABLET (>= 768px): TABEL */}
                 <div className="hidden md:block overflow-x-auto">
                   <table className="w-full text-left border-collapse text-xs sm:text-sm">
                     <thead>
-                      <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase">
+                      <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
                         <th className="py-3.5 px-5">No. Invoice</th>
                         <th className="py-3.5 px-5">Waktu</th>
                         <th className="py-3.5 px-5">Metode</th>
@@ -687,6 +789,8 @@ export default function SalesHistoryPage() {
                         const isSelected = selectedSale?.id === sale.id
                         const discount = Number(sale.discount_amount || 0)
                         const changeAmt = Number(sale.change_amount || 0)
+                        const sisaBon = getBonRemaining(sale)
+                        const isTrulyPaid = sale.payment_status === 'paid' && sisaBon === 0
                         return (
                           <tr
                             key={sale.id}
@@ -709,7 +813,7 @@ export default function SalesHistoryPage() {
                               })}
                             </td>
                             <td className="py-3.5 px-5 uppercase whitespace-nowrap space-y-1">
-                              <span className="px-2.5 py-1 bg-slate-100 text-slate-700 rounded-md font-semibold text-[11px] inline-block">
+                              <span className="px-2.5 py-1 bg-slate-100 text-slate-700 rounded-lg font-semibold text-[11px] inline-block">
                                 {sale.payment_method}
                               </span>
                               {changeAmt > 0 && (
@@ -727,12 +831,12 @@ export default function SalesHistoryPage() {
                             <td className="py-3.5 px-5 text-center whitespace-nowrap">
                               <span
                                 className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                                  sale.payment_status === 'paid'
+                                  isTrulyPaid
                                     ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                                     : 'bg-amber-50 text-amber-700 border border-amber-200'
                                 }`}
                               >
-                                {sale.payment_status === 'paid' ? 'LUNAS' : 'BON'}
+                                {isTrulyPaid ? 'LUNAS' : 'BON'}
                               </span>
                             </td>
                             <td className="py-3.5 px-5 text-right font-extrabold text-slate-900 whitespace-nowrap">
@@ -745,10 +849,11 @@ export default function SalesHistoryPage() {
                             </td>
                             <td className="py-3.5 px-5 text-center whitespace-nowrap">
                               <button
+                                type="button"
                                 onClick={() => setSelectedSale(sale)}
-                                className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition ${
+                                className={`px-3 py-1.5 rounded-2xl text-xs font-semibold transition cursor-pointer ${
                                   isSelected
-                                    ? 'bg-blue-600 text-white shadow-xs'
+                                    ? 'bg-blue-600 text-white shadow-2xs'
                                     : 'bg-blue-50 text-blue-600 hover:bg-blue-100'
                                 }`}
                               >
@@ -765,8 +870,7 @@ export default function SalesHistoryPage() {
             )}
           </div>
 
-          {/* PANEL DETAIL STRUK (DESKTOP >= 1024px) */}
-          <div className="hidden lg:flex bg-white border border-slate-200/90 rounded-2xl p-6 shadow-sm flex-col justify-between h-fit sticky top-6 space-y-4">
+          <div className="hidden lg:flex bg-white border border-slate-200/80 rounded-3xl p-6 shadow-sm flex-col justify-between h-fit sticky top-6 space-y-4">
             <h2 className="text-sm font-bold text-slate-900 border-b border-slate-100 pb-3">
               Rincian Struk Transaksi
             </h2>
@@ -786,17 +890,215 @@ export default function SalesHistoryPage() {
         </div>
       )}
 
-      {/* KONTEN TAB 2: RIWAYAT KAS OPERASIONAL */}
-      {activeTab === 'expenses' && (
-        <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
-          <div className="p-4 sm:px-6 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+      {/* TAB 2: HISTORY BON (HANYA DAFTAR SEMUA BON DENGAN CATATAN DETAIL) */}
+      {activeTab === 'bon' && (
+        <div className="bg-white border border-slate-200/80 rounded-3xl shadow-sm overflow-hidden">
+          <div className="p-4 sm:px-6 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 min-h-[52px]">
             <div className="flex items-center gap-2">
-              <Fuel className="w-4 h-4 text-amber-600" />
+              <HandCoins className="w-4 h-4 text-orange-600 shrink-0" />
+              <span className="font-bold text-xs sm:text-sm text-slate-800">
+                History Bon &amp; Pembayaran
+              </span>
+            </div>
+            <div className="text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1 rounded-full">
+              Sisa Bon Tercatat: Rp {totalUnpaidBon.toLocaleString('id-ID')}
+            </div>
+          </div>
+
+          {loading ? (
+            <div className="p-5 space-y-3 animate-pulse">
+              {[1, 2, 3].map((n) => (
+                <div key={n} className="h-16 bg-slate-100 rounded-2xl" />
+              ))}
+            </div>
+          ) : filteredBon.length === 0 ? (
+            <div className="py-14 px-4 text-center space-y-1.5">
+              <HandCoins className="w-8 h-8 text-slate-300 mx-auto" />
+              <p className="text-xs sm:text-sm font-semibold text-slate-600">
+                Belum ada history bon atau pembayaran bon
+              </p>
+              <p className="text-[11px] text-slate-400">
+                Catatan bon, cicilan, dan pelunasan bon akan tampil di sini secara realtime.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="md:hidden divide-y divide-slate-100">
+                {filteredBon.map((b) => {
+                  const sisa = getBonRemaining(b)
+                  const sudahBayar = getBonPaidAmount(b)
+                  const totalBon = Number(b.total_amount || 0)
+                  const statusKey = getBonStatusKey(b)
+
+                  return (
+                    <div key={b.id} className="p-3.5 min-[375px]:p-4 space-y-2.5 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="font-mono font-bold text-slate-900">
+                            {b.invoice_no || b.id.slice(0, 8)}
+                          </span>
+                          <p className="font-bold text-slate-800 mt-0.5">
+                            {b.customer_name || 'Pelanggan Umum'}
+                            {b.customer_phone ? ` • ${b.customer_phone}` : ''}
+                          </p>
+                        </div>
+
+                        {statusKey === 'paid' ? (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-50 text-emerald-700 border border-emerald-200 inline-flex items-center gap-1 shrink-0">
+                            <CheckCircle2 className="w-3 h-3" /> Lunas
+                          </span>
+                        ) : statusKey === 'installment' ? (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-sky-50 text-sky-700 border border-sky-200 inline-flex items-center gap-1 shrink-0">
+                            <Clock className="w-3 h-3" /> Cicilan
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-amber-50 text-amber-700 border border-amber-200 inline-flex items-center gap-1 shrink-0">
+                            <Clock className="w-3 h-3" /> Belum Bayar
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="bg-slate-50 border border-slate-200/70 rounded-xl p-2.5 space-y-1 text-[11px] text-slate-600">
+                        <div className="flex justify-between">
+                          <span>Tanggal Bon:</span>
+                          <span className="font-medium text-slate-800">
+                            {new Date(b.created_at).toLocaleString('id-ID', {
+                              dateStyle: 'short',
+                              timeStyle: 'short',
+                            })}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span>Catatan Pembayaran:</span>
+                          <span className="font-semibold text-slate-800">
+                            {statusKey === 'paid'
+                              ? `Lunas penuh via ${String(b.payment_method || '').toUpperCase()}`
+                              : statusKey === 'installment'
+                              ? `Sudah dicicil Rp ${sudahBayar.toLocaleString('id-ID')}, sisa Rp ${sisa.toLocaleString('id-ID')}`
+                              : `Belum ada pembayaran (sisa Rp ${sisa.toLocaleString('id-ID')})`}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="pt-1 flex items-center justify-between gap-2 text-[11px]">
+                        <span className="text-slate-500">
+                          Total: <strong>Rp {totalBon.toLocaleString('id-ID')}</strong> • Bayar:{' '}
+                          <strong className="text-emerald-600">
+                            Rp {sudahBayar.toLocaleString('id-ID')}
+                          </strong>
+                        </span>
+                        <span className="font-extrabold text-amber-700">
+                          Sisa: Rp {sisa.toLocaleString('id-ID')}
+                        </span>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                  <thead>
+                    <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
+                      <th className="py-3.5 px-5">Waktu Bon</th>
+                      <th className="py-3.5 px-5">No. Invoice</th>
+                      <th className="py-3.5 px-5">Pelanggan</th>
+                      <th className="py-3.5 px-5">Catatan Detail</th>
+                      <th className="py-3.5 px-5 text-right">Total Bon</th>
+                      <th className="py-3.5 px-5 text-right">Sudah Dibayar</th>
+                      <th className="py-3.5 px-5 text-right">Sisa Hutang</th>
+                      <th className="py-3.5 px-5 text-center">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-slate-700 text-xs">
+                    {filteredBon.map((b) => {
+                      const sisa = getBonRemaining(b)
+                      const sudahBayar = getBonPaidAmount(b)
+                      const totalBon = Number(b.total_amount || 0)
+                      const statusKey = getBonStatusKey(b)
+
+                      return (
+                        <tr key={b.id} className="hover:bg-slate-50/80 transition">
+                          <td className="py-3.5 px-5 text-slate-500 whitespace-nowrap">
+                            {new Date(b.created_at).toLocaleString('id-ID', {
+                              dateStyle: 'short',
+                              timeStyle: 'short',
+                            })}
+                          </td>
+                          <td className="py-3.5 px-5 font-mono font-bold text-slate-900 whitespace-nowrap">
+                            {b.invoice_no || b.id.slice(0, 8)}
+                          </td>
+                          <td className="py-3.5 px-5 whitespace-nowrap">
+                            <span className="font-bold text-slate-800 block">
+                              {b.customer_name || 'Pelanggan Umum'}
+                            </span>
+                            {b.customer_phone && (
+                              <span className="text-[10px] text-slate-400">{b.customer_phone}</span>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-5 text-[11px] text-slate-600 max-w-xs">
+                            {statusKey === 'paid' ? (
+                              <span>
+                                Lunas 100% (Rp {totalBon.toLocaleString('id-ID')}) via{' '}
+                                <strong className="uppercase">{b.payment_method}</strong>
+                              </span>
+                            ) : statusKey === 'installment' ? (
+                              <span>
+                                Cicilan masuk Rp {sudahBayar.toLocaleString('id-ID')} dari Rp{' '}
+                                {totalBon.toLocaleString('id-ID')}
+                              </span>
+                            ) : (
+                              <span>
+                                Bon penuh Rp {totalBon.toLocaleString('id-ID')} • Belum dibayar
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-5 text-right font-semibold text-slate-700 whitespace-nowrap">
+                            Rp {totalBon.toLocaleString('id-ID')}
+                          </td>
+                          <td className="py-3.5 px-5 text-right font-semibold text-emerald-600 whitespace-nowrap">
+                            Rp {sudahBayar.toLocaleString('id-ID')}
+                          </td>
+                          <td className="py-3.5 px-5 text-right font-extrabold text-amber-700 whitespace-nowrap">
+                            Rp {sisa.toLocaleString('id-ID')}
+                          </td>
+                          <td className="py-3.5 px-5 text-center whitespace-nowrap">
+                            {statusKey === 'paid' ? (
+                              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                LUNAS
+                              </span>
+                            ) : statusKey === 'installment' ? (
+                              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-sky-50 text-sky-700 border border-sky-200">
+                                CICILAN
+                              </span>
+                            ) : (
+                              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-amber-50 text-amber-700 border border-amber-200">
+                                BELUM BAYAR
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: RIWAYAT KAS OPERASIONAL */}
+      {activeTab === 'expenses' && (
+        <div className="bg-white border border-slate-200/80 rounded-3xl shadow-sm overflow-hidden">
+          <div className="p-4 sm:px-6 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 min-h-[52px]">
+            <div className="flex items-center gap-2">
+              <Fuel className="w-4 h-4 text-amber-600 shrink-0" />
               <span className="font-bold text-xs sm:text-sm text-slate-800">
                 Catatan Kas Keluar / Operasional Cabang
               </span>
             </div>
-            <div className="text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 px-3 py-1 rounded-xl">
+            <div className="text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 px-3 py-1 rounded-full">
               Total Kas Keluar: Rp {totalFilteredExpenses.toLocaleString('id-ID')}
             </div>
           </div>
@@ -804,7 +1106,7 @@ export default function SalesHistoryPage() {
           {loading ? (
             <div className="p-5 space-y-3 animate-pulse">
               {[1, 2, 3].map((n) => (
-                <div key={n} className="h-14 bg-slate-100 rounded-xl" />
+                <div key={n} className="h-14 bg-slate-100 rounded-2xl" />
               ))}
             </div>
           ) : filteredExpenses.length === 0 ? (
@@ -820,12 +1122,11 @@ export default function SalesHistoryPage() {
             </div>
           ) : (
             <>
-              {/* MOBILE LIST */}
               <div className="md:hidden divide-y divide-slate-100">
                 {filteredExpenses.map((exp) => (
                   <div key={exp.id} className="p-3.5 min-[375px]:p-4 space-y-2">
                     <div className="flex items-start justify-between gap-2">
-                      <span className="px-2 py-0.5 bg-amber-50 text-amber-700 border border-amber-200 rounded text-[10px] font-bold">
+                      <span className="px-2 py-0.5 bg-amber-50 text-amber-700 border border-amber-200 rounded-lg text-[10px] font-bold">
                         {exp.category}
                       </span>
                       <span className="text-xs font-extrabold text-rose-600">
@@ -848,11 +1149,10 @@ export default function SalesHistoryPage() {
                 ))}
               </div>
 
-              {/* DESKTOP TABLE */}
               <div className="hidden md:block overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs sm:text-sm">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase">
+                    <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
                       <th className="py-3.5 px-5">Waktu</th>
                       <th className="py-3.5 px-5">Kategori</th>
                       <th className="py-3.5 px-5">Keterangan Keperluan</th>
@@ -870,7 +1170,7 @@ export default function SalesHistoryPage() {
                           })}
                         </td>
                         <td className="py-3.5 px-5 whitespace-nowrap">
-                          <span className="px-2.5 py-1 bg-amber-50 text-amber-700 border border-amber-200 rounded-md font-semibold text-[11px]">
+                          <span className="px-2.5 py-1 bg-amber-50 text-amber-700 border border-amber-200 rounded-lg font-semibold text-[11px]">
                             {exp.category}
                           </span>
                         </td>
@@ -893,17 +1193,17 @@ export default function SalesHistoryPage() {
         </div>
       )}
 
-      {/* KONTEN TAB 3: RIWAYAT BUKA / TUTUP SHIFT KASIR */}
+      {/* TAB 4: RIWAYAT SHIFT KASIR */}
       {activeTab === 'shifts' && (
-        <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
-          <div className="p-4 sm:px-6 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+        <div className="bg-white border border-slate-200/80 rounded-3xl shadow-sm overflow-hidden">
+          <div className="p-4 sm:px-6 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 min-h-[52px]">
             <div className="flex items-center gap-2">
-              <Vault className="w-4 h-4 text-indigo-600" />
+              <Vault className="w-4 h-4 text-indigo-600 shrink-0" />
               <span className="font-bold text-xs sm:text-sm text-slate-800">
-                Log Buka & Tutup Kasir (Rekonsiliasi Laci)
+                Log Buka &amp; Tutup Kasir (Rekonsiliasi Laci)
               </span>
             </div>
-            <span className="text-[11px] font-semibold text-slate-400">
+            <span className="text-[11px] font-semibold text-slate-500 bg-slate-100 px-3 py-1 rounded-full">
               {filteredShifts.length} riwayat shift
             </span>
           </div>
@@ -911,7 +1211,7 @@ export default function SalesHistoryPage() {
           {loading ? (
             <div className="p-5 space-y-3 animate-pulse">
               {[1, 2, 3].map((n) => (
-                <div key={n} className="h-16 bg-slate-100 rounded-xl" />
+                <div key={n} className="h-16 bg-slate-100 rounded-2xl" />
               ))}
             </div>
           ) : filteredShifts.length === 0 ? (
@@ -926,7 +1226,6 @@ export default function SalesHistoryPage() {
             </div>
           ) : (
             <>
-              {/* MOBILE LIST */}
               <div className="md:hidden divide-y divide-slate-100">
                 {filteredShifts.map((sh) => {
                   const diff = Number(sh.final_cash || 0) - Number(sh.expected_cash || 0)
@@ -970,7 +1269,7 @@ export default function SalesHistoryPage() {
                         </p>
                       </div>
 
-                      <div className="grid grid-cols-3 gap-2 bg-slate-50 p-2.5 rounded-xl border border-slate-200/70 text-[11px]">
+                      <div className="grid grid-cols-3 gap-2 bg-slate-50 p-2.5 rounded-2xl border border-slate-200/70 text-[11px]">
                         <div>
                           <span className="block text-[10px] text-slate-400">Modal Awal</span>
                           <span className="font-bold text-slate-800">
@@ -1011,13 +1310,12 @@ export default function SalesHistoryPage() {
                 })}
               </div>
 
-              {/* DESKTOP TABLE */}
               <div className="hidden md:block overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs sm:text-sm">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase">
+                    <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
                       <th className="py-3.5 px-5">Kasir</th>
-                      <th className="py-3.5 px-5">Waktu Buka & Tutup</th>
+                      <th className="py-3.5 px-5">Waktu Buka &amp; Tutup</th>
                       <th className="py-3.5 px-5 text-right">Modal Awal</th>
                       <th className="py-3.5 px-5 text-right">Ekspektasi Sistem</th>
                       <th className="py-3.5 px-5 text-right">Kas Fisik Setor</th>
@@ -1111,108 +1409,22 @@ export default function SalesHistoryPage() {
         </div>
       )}
 
-      {/* MODAL DETAIL STRUK UNTUK MOBILE / TABLET (< 1024px) */}
+      {/* MODAL DETAIL STRUK MOBILE / TABLET */}
       {selectedSale && (
         <div className="lg:hidden fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 z-40">
-          <div className="bg-white rounded-t-3xl sm:rounded-2xl p-4 min-[375px]:p-5 max-w-md w-full space-y-4 shadow-2xl border border-slate-200 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:pb-5 max-h-[88dvh] overflow-y-auto">
+          <div className="bg-white rounded-t-3xl sm:rounded-3xl p-4 min-[375px]:p-5 max-w-md w-full space-y-4 shadow-2xl border border-slate-200 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:pb-5 max-h-[88dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h2 className="text-sm font-bold text-slate-900">Rincian Struk Transaksi</h2>
               <button
                 type="button"
                 onClick={() => setSelectedSale(null)}
-                className="p-1.5 rounded-lg bg-slate-100 text-slate-500 hover:text-slate-900"
+                className="p-1.5 rounded-xl bg-slate-100 text-slate-500 hover:text-slate-900 cursor-pointer"
                 aria-label="Tutup rincian"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             {renderReceiptDetail(selectedSale)}
-          </div>
-        </div>
-      )}
-
-      {/* MODAL KONFIRMASI PELUNASAN BON */}
-      {confirmSettleSale && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 min-[375px]:p-4 z-50">
-          <div className="bg-white rounded-2xl p-4 min-[375px]:p-5 sm:p-6 max-w-sm w-full space-y-4 shadow-xl border border-slate-200">
-            <div className="flex items-start gap-3">
-              <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
-                <CheckCircle2 className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <h3 className="text-sm font-bold text-slate-900">Tandai Nota Ini Lunas?</h3>
-                <p className="text-xs text-slate-500 mt-1 break-words leading-relaxed">
-                  Konfirmasi pelunasan bon{' '}
-                  <span className="font-mono font-bold text-slate-800">
-                    {confirmSettleSale.invoice_no}
-                  </span>{' '}
-                  atas nama{' '}
-                  <span className="font-bold text-slate-800">
-                    {confirmSettleSale.customer_name || 'Pelanggan Umum'}
-                  </span>{' '}
-                  senilai{' '}
-                  <span className="font-bold text-blue-600">
-                    Rp{' '}
-                    {Number(
-                      confirmSettleSale.remaining_debt ?? confirmSettleSale.total_amount
-                    ).toLocaleString('id-ID')}
-                  </span>
-                  .
-                </p>
-              </div>
-            </div>
-
-            {/* Pilihan Metode Pembayaran Pelunasan */}
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1.5">
-                Metode Pembayaran Diterima
-              </label>
-              <div className="grid grid-cols-3 gap-1.5">
-                {[
-                  { id: 'cash', label: 'Tunai', icon: Banknote },
-                  { id: 'qris', label: 'QRIS', icon: QrCode },
-                  { id: 'transfer', label: 'Transfer', icon: CreditCard },
-                ].map((m) => {
-                  const Icon = m.icon
-                  const active = settleMethod === m.id
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => setSettleMethod(m.id as 'cash' | 'qris' | 'transfer')}
-                      className={`py-2 px-2 rounded-xl border text-xs font-semibold flex flex-col items-center justify-center gap-1 transition ${
-                        active
-                          ? 'bg-emerald-600 text-white border-emerald-500 shadow-xs'
-                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                      }`}
-                    >
-                      <Icon className="w-3.5 h-3.5" />
-                      <span>{m.label}</span>
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-
-            <div className="flex gap-2 pt-1">
-              <button
-                type="button"
-                onClick={handleMarkAsPaid}
-                disabled={Boolean(settlingId)}
-                className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold transition disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
-              >
-                {settlingId && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>{settlingId ? 'Menyimpan...' : 'Ya, Sudah Lunas'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmSettleSale(null)}
-                disabled={Boolean(settlingId)}
-                className="px-4 py-2.5 bg-slate-100 text-slate-600 rounded-xl text-xs font-semibold hover:bg-slate-200 transition"
-              >
-                Batal
-              </button>
-            </div>
           </div>
         </div>
       )}

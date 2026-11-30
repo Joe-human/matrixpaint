@@ -62,9 +62,9 @@ const UNITS = [
   { value: 'pcs', label: 'Pcs / Buah' },
   { value: 'kg', label: 'Kilogram (kg) — 1 Stok = 1 kg (Bisa Ecer)' },
   { value: 'liter', label: 'Liter (L) — 1 Stok = 1 L / 1000 ml (Bisa Ecer)' },
+  { value: 'meter', label: 'Meter (m) — 1 Stok = 1 m / 100 cm (Bisa Ecer)' },
   { value: 'gram', label: 'Gram (gr)' },
   { value: 'ml', label: 'Mililiter (ml)' },
-  { value: 'meter', label: 'Meter (m)' },
   { value: 'kaleng', label: 'Kaleng' },
   { value: 'galon', label: 'Galon' },
   { value: 'pail', label: 'Pail (20L)' },
@@ -75,7 +75,7 @@ const UNITS = [
 
 function isFractionUnit(unitValue: string): boolean {
   const norm = unitValue.trim().toLowerCase()
-  return norm === 'kg' || norm === 'liter'
+  return norm === 'kg' || norm === 'liter' || norm === 'meter' || norm === 'm'
 }
 
 function inferQtyFromLabel(rawLabel: string, unit: string): string {
@@ -93,7 +93,7 @@ function inferQtyFromLabel(rawLabel: string, unit: string): string {
     }
   }
 
-  const numMatch = clean.match(/^(\d+(?:[.,]\d+)?)\s*(ml|l|liter|gr|gram|g|kg)?/)
+  const numMatch = clean.match(/^(\d+(?:[.,]\d+)?)\s*(ml|l|liter|gr|gram|g|kg|cm|mm|meter|m)?/)
   if (numMatch) {
     const val = parseFloat(numMatch[1].replace(',', '.'))
     const suffix = numMatch[2] || ''
@@ -108,6 +108,16 @@ function inferQtyFromLabel(rawLabel: string, unit: string): string {
 
       if (normUnit === 'kg') {
         if (suffix === 'gr' || suffix === 'gram' || suffix === 'g') {
+          return String(Number((val / 1000).toFixed(4)))
+        }
+        return String(Number(val.toFixed(4)))
+      }
+
+      if (normUnit === 'meter' || normUnit === 'm') {
+        if (suffix === 'cm') {
+          return String(Number((val / 100).toFixed(4)))
+        }
+        if (suffix === 'mm') {
           return String(Number((val / 1000).toFixed(4)))
         }
         return String(Number(val.toFixed(4)))
@@ -828,7 +838,33 @@ export default function MasterProductsPage() {
     const norm = u.toLowerCase()
     if (norm === 'liter') return 'Stok (1 = 1L / 1000ml)'
     if (norm === 'kg') return 'Stok (1 = 1kg)'
+    if (norm === 'meter' || norm === 'm') return 'Stok (1 = 1m / 100cm)'
     return `Stok (${u})`
+  }
+
+  const getFractionHelperText = (u: string) => {
+    const norm = u.toLowerCase()
+    if (norm === 'liter') {
+      return 'Satuan LITER aktif (1 Stok = 1 Liter / 1000ml): ketik varian misal 100ml (potong 0.1 stok), 250ml (potong 0.25 stok), 500ml (potong 0.5 stok).'
+    }
+    if (norm === 'meter' || norm === 'm') {
+      return 'Satuan METER aktif (1 Stok = 1 Meter / 100cm): ketik varian misal 25cm (potong 0.25 stok), 50cm (potong 0.5 stok), 1/2 (potong 0.5 stok).'
+    }
+    return 'Satuan KG aktif (1 Stok = 1kg): ketik varian misal 1/8 (potong 0.125 stok), 1/4 (potong 0.25 stok), 1/2 (potong 0.5 stok).'
+  }
+
+  const getVariantLabelPlaceholder = (u: string) => {
+    const norm = u.toLowerCase()
+    if (norm === 'kg') return '1/8'
+    if (norm === 'meter' || norm === 'm') return '50cm'
+    return '100ml'
+  }
+
+  const getVariantQtyPlaceholder = (u: string) => {
+    const norm = u.toLowerCase()
+    if (norm === 'kg') return '0.125'
+    if (norm === 'meter' || norm === 'm') return '0.5'
+    return '0.1'
   }
 
   return (
@@ -841,7 +877,7 @@ export default function MasterProductsPage() {
             <span>Katalog Produk Master &amp; Alokasi Stok</span>
           </h1>
           <p className="text-[11px] sm:text-xs text-slate-500 mt-1">
-            Kelola katalog terpusat, satuan kiloan/liter eceran bebas per cabang (1 stok = 1 liter / 1 kg), harga khusus cabang, dan import/export Excel.
+            Kelola katalog terpusat, satuan kiloan/liter/meter eceran bebas per cabang (1 stok = 1 liter / 1 kg / 1 meter), harga khusus cabang, dan import/export Excel.
           </p>
         </div>
 
@@ -1035,9 +1071,7 @@ export default function MasterProductsPage() {
               </p>
               <p className="text-[11px] text-slate-400 mt-0.5">
                 {isAddFractionUnit
-                  ? unit === 'liter'
-                    ? 'Satuan LITER aktif (1 Stok = 1 Liter / 1000ml): ketik varian misal 100ml (potong 0.1 stok), 250ml (potong 0.25 stok), 500ml (potong 0.5 stok).'
-                    : 'Satuan KG aktif (1 Stok = 1kg): ketik varian misal 1/8 (potong 0.125 stok), 1/4 (potong 0.25 stok), 1/2 (potong 0.5 stok).'
+                  ? getFractionHelperText(unit)
                   : 'Kosongkan kolom harga cabang jika ingin mengikuti Harga Jual Default di atas.'}
               </p>
             </div>
@@ -1112,7 +1146,7 @@ export default function MasterProductsPage() {
                               <div key={idx} className="grid grid-cols-12 gap-1 items-center">
                                 <input
                                   type="text"
-                                  placeholder={unit === 'kg' ? '1/8' : '100ml'}
+                                  placeholder={getVariantLabelPlaceholder(unit)}
                                   value={variant.label}
                                   onChange={(e) =>
                                     updateVariantRow(
@@ -1130,7 +1164,7 @@ export default function MasterProductsPage() {
                                   type="number"
                                   step="any"
                                   min="0"
-                                  placeholder={unit === 'kg' ? '0.125' : '0.1'}
+                                  placeholder={getVariantQtyPlaceholder(unit)}
                                   value={variant.qty}
                                   onChange={(e) =>
                                     updateVariantRow(
@@ -1520,9 +1554,7 @@ export default function MasterProductsPage() {
                     </p>
                     <p className="text-[11px] text-slate-400 mt-0.5">
                       {isEditFractionUnit
-                        ? editUnit === 'liter'
-                          ? 'Satuan LITER aktif (1 Stok = 1 Liter / 1000ml): 100ml potong 0.1 stok, 250ml potong 0.25 stok, 500ml potong 0.5 stok.'
-                          : 'Satuan KG aktif (1 Stok = 1kg): 1/8 potong 0.125 stok, 1/4 potong 0.25 stok, 1/2 potong 0.5 stok.'
+                        ? getFractionHelperText(editUnit)
                         : 'Kosongkan harga cabang jika ingin mengikuti Harga Jual Default.'}
                     </p>
                   </div>
@@ -1598,7 +1630,7 @@ export default function MasterProductsPage() {
                                     <div key={idx} className="grid grid-cols-12 gap-1 items-center">
                                       <input
                                         type="text"
-                                        placeholder={editUnit === 'kg' ? '1/8' : '100ml'}
+                                        placeholder={getVariantLabelPlaceholder(editUnit)}
                                         value={variant.label}
                                         onChange={(e) =>
                                           updateVariantRow(
@@ -1616,7 +1648,7 @@ export default function MasterProductsPage() {
                                         type="number"
                                         step="any"
                                         min="0"
-                                        placeholder={editUnit === 'kg' ? '0.125' : '0.1'}
+                                        placeholder={getVariantQtyPlaceholder(editUnit)}
                                         value={variant.qty}
                                         onChange={(e) =>
                                           updateVariantRow(

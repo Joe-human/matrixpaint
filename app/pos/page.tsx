@@ -80,7 +80,7 @@ const EXPENSE_CATEGORIES = [
 
 function isRetailFractionUnit(unit: string): boolean {
   const norm = (unit || '').trim().toLowerCase()
-  return norm === 'kg' || norm === 'liter'
+  return norm === 'kg' || norm === 'liter' || norm === 'meter' || norm === 'm'
 }
 
 function parseRetailVariants(raw: any): RetailVariant[] {

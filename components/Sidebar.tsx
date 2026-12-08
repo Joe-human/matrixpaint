@@ -6,6 +6,7 @@ import Image from 'next/image'
 import { usePathname, useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import {
+  NotebookPen,
   LayoutDashboard,
   Users,
   Building2,
@@ -133,6 +134,7 @@ export default function Sidebar() {
           { name: 'Manajemen Supplier', path: '/dashboard/owner/suppliers', icon: Truck },
           { name: 'Purchase Order (PO)', path: '/dashboard/owner/purchase-orders', icon: FileText },
           { name: 'Pelunasan Bon', path: '/dashboard/owner/receivables', icon: RotateCcw },
+          { name: 'Catatan Pribadi', path: '/dashboard/owner/catatan-pribadi', icon: NotebookPen },
           { name: 'Laporan Finansial', path: '/dashboard/owner/financials', icon: PieChart },
           { name: 'Audit Log Aktivitas', path: '/dashboard/owner/audit-logs', icon: ClipboardList },
         ],

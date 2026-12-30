@@ -77,7 +77,7 @@ export default function ReceivablesPage() {
 
     const { data: byId } = await supabase
       .from('users')
-      .select('company_id, outlet_id, outlets(name)')
+      .select('id, company_id, outlet_id, outlets(name)')
       .eq('id', session.user.id)
       .maybeSingle()
 
@@ -86,7 +86,7 @@ export default function ReceivablesPage() {
     if (session.user.email) {
       const { data: byEmail } = await supabase
         .from('users')
-        .select('company_id, outlet_id, outlets(name)')
+        .select('id, company_id, outlet_id, outlets(name)')
         .eq('email', session.user.email)
         .maybeSingle()
       return byEmail
@@ -274,7 +274,25 @@ export default function ReceivablesPage() {
 
     try {
       setSubmitting(true)
-      const activeCompanyId = companyId || (await getUserScope())?.company_id || null
+      const scope = await getUserScope()
+      const activeCompanyId = companyId || scope?.company_id || null
+      const activeOutletId = scope?.outlet_id || null
+      const activeCashierId = scope?.id || null
+
+      let activeShiftId: string | null = null
+      if (activeOutletId) {
+        const { data: openShift } = await supabase
+          .from('cashier_shifts')
+          .select('id')
+          .eq('outlet_id', activeOutletId)
+          .eq('status', 'open')
+          .order('start_time', { ascending: false })
+          .limit(1)
+          .maybeSingle()
+        activeShiftId = openShift?.id || null
+      }
+
+      const paidAtIso = new Date().toISOString()
       let moneyLeft = payNominal
 
       const recordsToProcess =
@@ -313,6 +331,28 @@ export default function ReceivablesPage() {
           )
         }
 
+        // Catat kejadian pembayaran bon ke log shift aktif (agar masuk rekap kasir hari ini tanpa mengubah tanggal nota asal)
+        if (activeOutletId && activeCashierId) {
+          const { error: logErr } = await supabase.from('debt_payments').insert([
+            {
+              company_id: activeCompanyId,
+              outlet_id: activeOutletId,
+              cashier_id: activeCashierId,
+              shift_id: activeShiftId,
+              transaction_id: rec.id,
+              customer_name: selectedDebtor.customerName,
+              invoice_no: rec.invoice_no,
+              amount: applied,
+              payment_method: settleMethod,
+              remaining_after: newSisa,
+              paid_at: paidAtIso,
+            },
+          ])
+          if (logErr && logErr.code !== '42P01') {
+            console.warn('Gagal mencatat log debt_payments:', logErr.message)
+          }
+        }
+
         moneyLeft -= applied
       }
 
@@ -328,12 +368,12 @@ export default function ReceivablesPage() {
       if (sisaSetelahBayar === 0) {
         showFeedback(
           'success',
-          `Hutang ${targetLabel} sudah LUNAS via ${settleMethod.toUpperCase()} dan otomatis masuk ke Riwayat.`
+          `Hutang ${targetLabel} sudah LUNAS via ${settleMethod.toUpperCase()} dan masuk ke Rekap Kasir shift aktif.`
         )
       } else {
         showFeedback(
           'success',
-          `Pembayaran Rp ${payNominal.toLocaleString('id-ID')} (${targetLabel}) dicatat! Sisa Rp ${sisaSetelahBayar.toLocaleString('id-ID')} dan riwayat terupdate.`
+          `Pembayaran Rp ${payNominal.toLocaleString('id-ID')} (${targetLabel}) dicatat! Sisa Rp ${sisaSetelahBayar.toLocaleString('id-ID')} dan masuk ke Rekap Kasir.`
         )
       }
 

@@ -18,6 +18,7 @@ import {
   MapPin,
   Calculator,
   Fuel,
+  Receipt,
 } from 'lucide-react'
 
 interface ShiftData {
@@ -30,6 +31,22 @@ interface ShiftData {
   final_cash?: number | null
   expected_cash?: number | null
   status: 'open' | 'closed'
+}
+
+interface DebtPaymentLog {
+  id: string
+  transaction_id: string
+  customer_name: string | null
+  invoice_no: string | null
+  amount: number
+  payment_method: 'cash' | 'qris' | 'transfer'
+  remaining_after: number
+  paid_at: string
+  transactions?: {
+    created_at?: string | null
+    invoice_no?: string | null
+    customer_name?: string | null
+  } | null
 }
 
 export default function POSShiftPage() {
@@ -55,6 +72,7 @@ export default function POSShiftPage() {
   const [nonCashSales, setNonCashSales] = useState(0)
   const [unpaidSales, setUnpaidSales] = useState(0)
   const [operationalExpenses, setOperationalExpenses] = useState(0)
+  const [debtPayments, setDebtPayments] = useState<DebtPaymentLog[]>([])
 
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
     null
@@ -69,6 +87,7 @@ export default function POSShiftPage() {
 
   const fetchShiftTransactions = useCallback(
     async (
+      shiftId: string,
       startTime: string,
       outletId: string,
       cashierId: string,
@@ -88,11 +107,11 @@ export default function POSShiftPage() {
 
       const { data: txs } = await txQuery
 
-      if (txs) {
-        let netDrawerCash = 0
-        let nonCash = 0
-        let unpaid = 0
+      let netDrawerCash = 0
+      let nonCash = 0
+      let unpaid = 0
 
+      if (txs) {
         txs.forEach((tx: any) => {
           const total = Number(tx.total_amount || 0)
           const paid = Number(tx.paid_amount || total)
@@ -102,28 +121,49 @@ export default function POSShiftPage() {
           if (tx.payment_status === 'unpaid' || tx.payment_method === 'piutang') {
             unpaid += total
           } else if (tx.payment_method === 'cash') {
-            // Uang tunai masuk laci dikurangi kembalian JIKA kembaliannya juga tunai
             netDrawerCash += paid - (chMethod === 'cash' ? change : 0)
             if (chMethod === 'transfer' && change > 0) {
-              // Selisih kembalian dikirim via transfer
               nonCash -= change
             }
           } else {
-            // Pembayaran QRIS / Bank
             nonCash += paid
             if (chMethod === 'cash' && change > 0) {
-              // Pelanggan transfer lebih lalu minta kembalian uang cash dari laci
               netDrawerCash -= change
             }
           }
         })
-
-        setCashDrawerDelta(netDrawerCash)
-        setNonCashSales(nonCash)
-        setUnpaidSales(unpaid)
       }
 
-      // 2. Ambil pengeluaran kas operasional selama shift
+      // 2. Ambil pelunasan/cicilan bon yang dibayar pada shift ini (riwayat nota asalnya tetap tampil)
+      let payQuery = supabase
+        .from('debt_payments')
+        .select(
+          'id, transaction_id, customer_name, invoice_no, amount, payment_method, remaining_after, paid_at, transactions(created_at, invoice_no, customer_name)'
+        )
+        .eq('outlet_id', outletId)
+        .or(`shift_id.eq.${shiftId},paid_at.gte.${startTime}`)
+        .order('paid_at', { ascending: false })
+
+      if (companyId) payQuery = payQuery.eq('company_id', companyId)
+
+      const { data: payLogs, error: payErr } = await payQuery
+      const validLogs = payErr ? [] : ((payLogs || []) as unknown as DebtPaymentLog[])
+
+      validLogs.forEach((log) => {
+        const amt = Number(log.amount || 0)
+        if (log.payment_method === 'cash') {
+          netDrawerCash += amt
+        } else {
+          nonCash += amt
+        }
+      })
+
+      setDebtPayments(validLogs)
+      setCashDrawerDelta(netDrawerCash)
+      setNonCashSales(nonCash)
+      setUnpaidSales(unpaid)
+
+      // 3. Ambil pengeluaran kas operasional selama shift
       let expQuery = supabase
         .from('operational_expenses')
         .select('amount')
@@ -193,6 +233,7 @@ export default function POSShiftPage() {
           if (shift) {
             setActiveShift(shift as ShiftData)
             await fetchShiftTransactions(
+              shift.id,
               shift.start_time,
               userData.outlet_id,
               userData.id,
@@ -200,6 +241,7 @@ export default function POSShiftPage() {
             )
           } else {
             setActiveShift(null)
+            setDebtPayments([])
           }
         }
       } catch (err) {
@@ -236,6 +278,7 @@ export default function POSShiftPage() {
     setRefreshing(true)
     try {
       await fetchShiftTransactions(
+        activeShift.id,
         activeShift.start_time,
         cashierInfo.outletId,
         cashierInfo.id,
@@ -280,8 +323,10 @@ export default function POSShiftPage() {
       setNonCashSales(0)
       setUnpaidSales(0)
       setOperationalExpenses(0)
+      setDebtPayments([])
       showFeedback('success', 'Shift kasir berhasil dibuka! Selamat bertugas.')
       await fetchShiftTransactions(
+        data.id,
         data.start_time,
         cashierInfo.outletId,
         cashierInfo.id,
@@ -336,6 +381,7 @@ export default function POSShiftPage() {
       setNonCashSales(0)
       setUnpaidSales(0)
       setOperationalExpenses(0)
+      setDebtPayments([])
       showFeedback('success', 'Shift berhasil ditutup! Laporan rekonsiliasi kas telah tersimpan.')
     } catch (err: any) {
       setShowConfirmClose(false)
@@ -351,6 +397,7 @@ export default function POSShiftPage() {
     : 0
   const actualCashNum = Number(actualCashInput) || 0
   const cashDifference = actualCashNum - expectedCashTotal
+  const totalDebtPaidInShift = debtPayments.reduce((s, p) => s + Number(p.amount || 0), 0)
 
   if (loading) {
     return (
@@ -563,6 +610,71 @@ export default function POSShiftPage() {
               </p>
             </div>
           </div>
+
+          {/* RIWAYAT PELUNASAN BON DI SHIFT INI */}
+          {debtPayments.length > 0 && (
+            <div className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
+              <div className="px-4 py-3 bg-slate-50/80 border-b border-slate-200/70 flex items-center justify-between gap-2">
+                <h2 className="text-xs font-bold text-slate-800 flex items-center gap-2">
+                  <Receipt className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>Pelunasan / Cicilan Bon di Shift Ini</span>
+                </h2>
+                <span className="text-xs font-extrabold text-emerald-700">
+                  Total: Rp {totalDebtPaidInShift.toLocaleString('id-ID')}
+                </span>
+              </div>
+              <div className="divide-y divide-slate-100 text-xs">
+                {debtPayments.map((log) => {
+                  const inv = log.invoice_no || log.transactions?.invoice_no || '-'
+                  const cust = log.customer_name || log.transactions?.customer_name || 'Pelanggan'
+                  const originDate = log.transactions?.created_at
+                    ? new Date(log.transactions.created_at).toLocaleDateString('id-ID', {
+                        day: '2-digit',
+                        month: 'short',
+                      })
+                    : null
+
+                  return (
+                    <div
+                      key={log.id}
+                      className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-slate-900">{cust}</span>
+                          <span className="font-mono text-[10px] bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md">
+                            Nota {inv}
+                          </span>
+                          {originDate && (
+                            <span className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                              Bon asal: {originDate}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-400">
+                          Dibayar shift ini:{' '}
+                          {new Date(log.paid_at).toLocaleString('id-ID', {
+                            dateStyle: 'medium',
+                            timeStyle: 'short',
+                          })}{' '}
+                          • Sisa nota: Rp {Number(log.remaining_after || 0).toLocaleString('id-ID')}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-blue-50 text-blue-700 border border-blue-200">
+                          {log.payment_method}
+                        </span>
+                        <span className="font-extrabold text-emerald-700">
+                          + Rp {Number(log.amount || 0).toLocaleString('id-ID')}
+                        </span>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
 
           {/* FORM REKONSILIASI & TUTUP SHIFT */}
           <div className="bg-white p-4 min-[375px]:p-6 rounded-2xl border border-slate-200/90 shadow-sm space-y-4 max-w-lg mx-auto">

@@ -32,8 +32,22 @@ interface OutletOption {
   name: string
 }
 
+function toLocalDateInputValue(date: Date): string {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
 export default function ReportsPage() {
-  const [period, setPeriod] = useState<'daily' | 'monthly' | 'yearly'>('daily')
+  const todayStr = toLocalDateInputValue(new Date())
+  const yesterdayStr = toLocalDateInputValue(new Date(Date.now() - 86_400_000))
+
+  const [filterMode, setFilterMode] = useState<'single' | 'range'>('single')
+  const [singleDate, setSingleDate] = useState<string>(todayStr)
+  const [startDate, setStartDate] = useState<string>(todayStr)
+  const [endDate, setEndDate] = useState<string>(todayStr)
+
   const [reportData, setReportData] = useState<ReportRow[]>([])
   const [outlets, setOutlets] = useState<OutletOption[]>([])
   const [selectedOutletId, setSelectedOutletId] = useState<string>('ALL')
@@ -87,15 +101,31 @@ export default function ReportsPage() {
         return
       }
 
-      const startDate = new Date()
+      const rawStart = filterMode === 'single' ? singleDate : startDate
+      const rawEnd = filterMode === 'single' ? singleDate : endDate
 
-      if (period === 'daily') startDate.setHours(0, 0, 0, 0)
-      else if (period === 'monthly') {
-        startDate.setDate(1)
-        startDate.setHours(0, 0, 0, 0)
-      } else if (period === 'yearly') {
-        startDate.setMonth(0, 1)
-        startDate.setHours(0, 0, 0, 0)
+      const effectiveStart = rawStart && rawEnd && rawStart > rawEnd ? rawEnd : rawStart
+      const effectiveEnd = rawStart && rawEnd && rawStart > rawEnd ? rawStart : rawEnd
+
+      const startIso = effectiveStart
+        ? new Date(`${effectiveStart}T00:00:00.000`).toISOString()
+        : null
+      const endIso = effectiveEnd
+        ? new Date(`${effectiveEnd}T23:59:59.999`).toISOString()
+        : null
+
+      let txItemsQuery = supabase
+        .from('transaction_items')
+        .select(`
+          product_id, qty, subtotal, transactions!inner(created_at, outlet_id, company_id)
+        `)
+        .eq('transactions.company_id', companyId)
+
+      if (startIso) {
+        txItemsQuery = txItemsQuery.gte('transactions.created_at', startIso)
+      }
+      if (endIso) {
+        txItemsQuery = txItemsQuery.lte('transactions.created_at', endIso)
       }
 
       const [outletsRes, productsRes, txItemsRes] = await Promise.all([
@@ -110,13 +140,7 @@ export default function ReportsPage() {
             id, sku, name, unit, price, cost_price, outlet_stocks(outlet_id, stock)
           `)
           .eq('company_id', companyId),
-        supabase
-          .from('transaction_items')
-          .select(`
-            product_id, qty, subtotal, transactions!inner(created_at, outlet_id, company_id)
-          `)
-          .eq('transactions.company_id', companyId)
-          .gte('transactions.created_at', startDate.toISOString()),
+        txItemsQuery,
       ])
 
       const outletsData = outletsRes.data || []
@@ -172,7 +196,7 @@ export default function ReportsPage() {
     } finally {
       setLoading(false)
     }
-  }, [getCompanyId, period])
+  }, [getCompanyId, filterMode, singleDate, startDate, endDate])
 
   useEffect(() => {
     const now = new Date()
@@ -205,10 +229,13 @@ export default function ReportsPage() {
   const grandTotalRevenue = filteredData.reduce((sum, r) => sum + r.totalRevenue, 0)
   const grandTotalProfit = grandTotalRevenue - grandTotalCost
 
+  const periodLabel =
+    filterMode === 'single'
+      ? singleDate || 'SEMUA TANGGAL'
+      : `${startDate || 'AWAL'} S/D ${endDate || 'AKHIR'}`
+
   const exportToExcel = () => {
     setShowExportMenu(false)
-    const periodName =
-      period === 'daily' ? 'HARIAN' : period === 'monthly' ? 'BULANAN' : 'TAHUNAN'
     const branchLabel =
       selectedOutletId === 'ALL'
         ? 'SEMUA CABANG'
@@ -229,7 +256,7 @@ export default function ReportsPage() {
         </style>
       </head>
       <body>
-        <div class="title">MATRIXPAINT — LAPORAN REKAP ${branchLabel} (${periodName})</div>
+        <div class="title">MATRIXPAINT — LAPORAN REKAP ${branchLabel} (${periodLabel})</div>
         <div class="subtitle">Tanggal Ekspor: ${printDate} | Enterprise POS &amp; Inventory Management</div>
         <br/>
         <table border="1" cellspacing="0" cellpadding="6">
@@ -264,7 +291,7 @@ export default function ReportsPage() {
                 <td class="center">${r.totalQtySold}</td>
                 <td class="center">${r.totalStock}</td>
                 <td class="num">Rp ${r.totalCost.toLocaleString('id-ID')}</td>
-                <td className="num">Rp ${r.totalRevenue.toLocaleString('id-ID')}</td>
+                <td class="num">Rp ${r.totalRevenue.toLocaleString('id-ID')}</td>
                 <td class="num">Rp ${(r.totalRevenue - r.totalCost).toLocaleString('id-ID')}</td>
               </tr>`
               )
@@ -272,7 +299,7 @@ export default function ReportsPage() {
           </tbody>
           <tfoot>
             <tr class="total-row">
-              <td colspan="7" align="right">TOTAL AKUMULASI PERIODE (${periodName}):</td>
+              <td colspan="7" align="right">TOTAL AKUMULASI PERIODE (${periodLabel}):</td>
               <td class="center">${grandTotalQtySold}</td>
               <td class="center">${grandTotalStock}</td>
               <td class="num">Rp ${grandTotalCost.toLocaleString('id-ID')}</td>
@@ -284,11 +311,16 @@ export default function ReportsPage() {
       </body>
       </html>`
 
+    const fileSuffix =
+      filterMode === 'single'
+        ? singleDate || 'all'
+        : `${startDate || 'all'}_sd_${endDate || 'all'}`
+
     const blob = new Blob([excelTemplate], { type: 'application/vnd.ms-excel' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `Laporan_Rekap_PerCabang_${periodName}_${Date.now()}.xls`
+    a.download = `Laporan_Rekap_PerCabang_${fileSuffix}_${Date.now()}.xls`
     a.click()
     URL.revokeObjectURL(url)
   }
@@ -340,21 +372,93 @@ export default function ReportsPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto justify-between lg:justify-end">
-            <div className="bg-slate-100 p-1 rounded-2xl border border-slate-200 flex space-x-1 text-xs">
-              {(['daily', 'monthly', 'yearly'] as const).map((p) => (
+            {/* 2 OPSI FILTER: PER TANGGAL & DARI - SAMPAI */}
+            <div className="bg-slate-100 p-1 rounded-2xl border border-slate-200 flex flex-wrap items-center gap-1.5 text-xs">
+              <div className="flex items-center gap-1">
                 <button
-                  key={p}
                   type="button"
-                  onClick={() => setPeriod(p)}
-                  className={`px-3.5 py-1.5 rounded-xl font-semibold transition cursor-pointer ${
-                    period === p
+                  onClick={() => setFilterMode('single')}
+                  className={`px-3 py-1.5 rounded-xl font-semibold transition cursor-pointer ${
+                    filterMode === 'single'
                       ? 'bg-white text-slate-900 shadow-sm'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  {p === 'daily' ? 'Harian' : p === 'monthly' ? 'Bulanan' : 'Tahunan'}
+                  Per Tanggal
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStartDate(singleDate || todayStr)
+                    setEndDate(singleDate || todayStr)
+                    setFilterMode('range')
+                  }}
+                  className={`px-3 py-1.5 rounded-xl font-semibold transition cursor-pointer ${
+                    filterMode === 'range'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Dari - Sampai
+                </button>
+              </div>
+
+              {filterMode === 'single' ? (
+                <div className="flex flex-wrap items-center gap-1 px-1">
+                  <input
+                    type="date"
+                    aria-label="Pilih Tanggal Laporan"
+                    value={singleDate}
+                    onChange={(e) => setSingleDate(e.target.value)}
+                    className="px-2 py-1 rounded-xl border border-slate-200 bg-white text-slate-900 font-semibold focus:outline-none focus:border-blue-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setSingleDate(todayStr)}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer ${
+                      singleDate === todayStr
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-600 hover:bg-white'
+                    }`}
+                  >
+                    Hari Ini
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSingleDate(yesterdayStr)}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer ${
+                      singleDate === yesterdayStr
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-600 hover:bg-white'
+                    }`}
+                  >
+                    Kemarin
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-1.5 px-1">
+                  <label className="flex items-center gap-1 text-[11px] text-slate-600 font-medium">
+                    <span>Dari</span>
+                    <input
+                      type="date"
+                      value={startDate}
+                      max={endDate || undefined}
+                      onChange={(e) => setStartDate(e.target.value)}
+                      className="px-2 py-1 rounded-xl border border-slate-200 bg-white text-slate-900 font-semibold focus:outline-none focus:border-blue-500"
+                    />
+                  </label>
+                  <label className="flex items-center gap-1 text-[11px] text-slate-600 font-medium">
+                    <span>Sampai</span>
+                    <input
+                      type="date"
+                      value={endDate}
+                      min={startDate || undefined}
+                      onChange={(e) => setEndDate(e.target.value)}
+                      className="px-2 py-1 rounded-xl border border-slate-200 bg-white text-slate-900 font-semibold focus:outline-none focus:border-blue-500"
+                    />
+                  </label>
+                </div>
+              )}
             </div>
 
             <div className="relative" ref={exportMenuRef}>
@@ -433,7 +537,7 @@ export default function ReportsPage() {
             </div>
             <div className="text-right">
               <h2 className="text-sm font-bold uppercase text-slate-900 tracking-wider">
-                LAPORAN REKAP PER CABANG ({period.toUpperCase()})
+                LAPORAN REKAP PER CABANG ({periodLabel})
               </h2>
               <p className="text-[10px] font-medium text-slate-600 mt-1">
                 Tanggal Cetak: <span className="font-bold text-slate-900">{printDate}</span>
@@ -485,7 +589,7 @@ export default function ReportsPage() {
                 Belum ada data stok atau transaksi pada periode ini
               </p>
               <p className="text-[11px] text-slate-400">
-                Coba pilih rentang periode lain atau reset filter pencarian.
+                Coba pilih tanggal atau rentang lain atau reset filter pencarian.
               </p>
             </div>
           ) : (
@@ -608,7 +712,7 @@ export default function ReportsPage() {
                         colSpan={6}
                         className="py-3.5 px-4 print:py-2 print:px-2 text-right uppercase text-xs print:text-[10px]"
                       >
-                        TOTAL AKUMULASI PERIODE ({period.toUpperCase()}):
+                        TOTAL AKUMULASI PERIODE ({periodLabel}):
                       </td>
                       <td className="py-3.5 px-4 print:py-2 print:px-2 text-center text-sm print:text-xs">
                         {grandTotalQtySold}

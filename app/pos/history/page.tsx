@@ -18,6 +18,8 @@ import {
   Vault,
   HandCoins,
   Radio,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react'
 
 interface SaleRecord {
@@ -46,6 +48,18 @@ interface SaleRecord {
   }[]
 }
 
+interface DebtPaymentRecord {
+  id: string
+  transaction_id: string
+  customer_name: string | null
+  invoice_no: string | null
+  amount: number
+  payment_method: 'cash' | 'qris' | 'transfer'
+  remaining_after: number
+  paid_at: string
+  users?: { name: string } | null
+}
+
 interface OperationalExpenseRecord {
   id: string
   category: string
@@ -70,9 +84,12 @@ type BonStatusKey = 'unpaid' | 'installment' | 'paid'
 
 export default function SalesHistoryPage() {
   const [activeTab, setActiveTab] = useState<'sales' | 'bon' | 'expenses' | 'shifts'>('sales')
+  const [bonSubView, setBonSubView] = useState<'notes' | 'payments'>('notes')
   const [sales, setSales] = useState<SaleRecord[]>([])
+  const [debtPayments, setDebtPayments] = useState<DebtPaymentRecord[]>([])
   const [expenses, setExpenses] = useState<OperationalExpenseRecord[]>([])
   const [shifts, setShifts] = useState<CashierShiftRecord[]>([])
+  const [expandedBonIds, setExpandedBonIds] = useState<Record<string, boolean>>({})
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [selectedSale, setSelectedSale] = useState<SaleRecord | null>(null)
@@ -150,6 +167,16 @@ export default function SalesHistoryPage() {
         if (activeCompanyId) salesQuery = salesQuery.eq('company_id', activeCompanyId)
         if (userData.outlet_id) salesQuery = salesQuery.eq('outlet_id', userData.outlet_id)
 
+        let payQuery = supabase
+          .from('debt_payments')
+          .select(
+            'id, transaction_id, customer_name, invoice_no, amount, payment_method, remaining_after, paid_at, users(name)'
+          )
+          .order('paid_at', { ascending: false })
+
+        if (activeCompanyId) payQuery = payQuery.eq('company_id', activeCompanyId)
+        if (userData.outlet_id) payQuery = payQuery.eq('outlet_id', userData.outlet_id)
+
         let expQuery = supabase
           .from('operational_expenses')
           .select('id, category, description, amount, created_at, users(name)')
@@ -167,8 +194,9 @@ export default function SalesHistoryPage() {
 
         if (userData.outlet_id) shiftQuery = shiftQuery.eq('outlet_id', userData.outlet_id)
 
-        const [salesRes, expRes, shiftRes] = await Promise.all([
+        const [salesRes, payRes, expRes, shiftRes] = await Promise.all([
           salesQuery,
+          payQuery,
           expQuery,
           shiftQuery,
         ])
@@ -181,6 +209,11 @@ export default function SalesHistoryPage() {
           const list = salesRes.data as unknown as SaleRecord[]
           setSales(list)
           setSelectedSale((prev) => (prev ? list.find((s) => s.id === prev.id) || null : null))
+        }
+        if (!payRes.error && payRes.data) {
+          setDebtPayments(payRes.data as unknown as DebtPaymentRecord[])
+        } else {
+          setDebtPayments([])
         }
         if (expRes.data) {
           setExpenses(expRes.data as unknown as OperationalExpenseRecord[])
@@ -215,23 +248,22 @@ export default function SalesHistoryPage() {
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'transactions', filter: outletFilter },
-          () => {
-            fetchHistory(false, true)
-          }
+          () => fetchHistory(false, true)
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'debt_payments', filter: outletFilter },
+          () => fetchHistory(false, true)
         )
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'operational_expenses', filter: outletFilter },
-          () => {
-            fetchHistory(false, true)
-          }
+          () => fetchHistory(false, true)
         )
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'cashier_shifts', filter: outletFilter },
-          () => {
-            fetchHistory(false, true)
-          }
+          () => fetchHistory(false, true)
         )
         .subscribe()
     }
@@ -271,6 +303,12 @@ export default function SalesHistoryPage() {
     return getLocalDateKey(isoDate) === dateFilter
   }
 
+  const paymentsByTxId = debtPayments.reduce<Record<string, DebtPaymentRecord[]>>((acc, p) => {
+    if (!acc[p.transaction_id]) acc[p.transaction_id] = []
+    acc[p.transaction_id].push(p)
+    return acc
+  }, {})
+
   const getBonRemaining = (s: SaleRecord) => {
     if (s.remaining_debt !== null && s.remaining_debt !== undefined) {
       return Math.max(0, Number(s.remaining_debt))
@@ -279,16 +317,26 @@ export default function SalesHistoryPage() {
   }
 
   const getBonPaidAmount = (s: SaleRecord) => {
+    const txLogs = paymentsByTxId[s.id] || []
+    if (txLogs.length > 0) {
+      const sumLogs = txLogs.reduce((sum, p) => sum + Number(p.amount || 0), 0)
+      return Math.min(Number(s.total_amount || 0), sumLogs)
+    }
     const sisa = getBonRemaining(s)
     const total = Math.max(0, Number(s.total_amount || 0))
-    if (s.paid_amount !== null && s.paid_amount !== undefined) {
-      const explicitPaid = Math.max(0, Number(s.paid_amount))
-      if (explicitPaid > 0) return Math.min(total, explicitPaid)
-    }
-    if (s.payment_status === 'paid' && sisa === 0) {
+    if (s.payment_status === 'paid' && sisa === 0 && s.payment_method === 'piutang') {
       return total
     }
-    return Math.max(0, total - sisa)
+    if (s.payment_status === 'unpaid') {
+      return Math.max(0, total - sisa)
+    }
+    return 0
+  }
+
+  const isBonRelated = (s: SaleRecord) => {
+    const sisa = getBonRemaining(s)
+    const hasPayments = (paymentsByTxId[s.id] || []).length > 0
+    return s.payment_status === 'unpaid' || s.payment_method === 'piutang' || sisa > 0 || hasPayments
   }
 
   const getBonStatusKey = (s: SaleRecord): BonStatusKey => {
@@ -297,17 +345,6 @@ export default function SalesHistoryPage() {
     if (s.payment_status === 'paid' && sisa === 0) return 'paid'
     if (sudahBayar > 0 && sisa > 0) return 'installment'
     return 'unpaid'
-  }
-
-  const isBonRelated = (s: SaleRecord) => {
-    const sisa = getBonRemaining(s)
-    const sudahBayar = getBonPaidAmount(s)
-    return (
-      s.payment_status === 'unpaid' ||
-      s.payment_method === 'piutang' ||
-      sisa > 0 ||
-      (s.payment_status === 'paid' && sudahBayar > 0 && String(s.invoice_no || '').startsWith('INV-'))
-    )
   }
 
   const bonRecords = sales.filter(isBonRelated)
@@ -342,7 +379,21 @@ export default function SalesHistoryPage() {
     return matchDate && matchQuery
   })
 
+  const filteredDebtPayments = debtPayments.filter((p) => {
+    const matchDate = matchesDateFilter(p.paid_at)
+    const q = searchQuery.toLowerCase().trim()
+    return (
+      matchDate &&
+      (!q ||
+        (p.invoice_no || '').toLowerCase().includes(q) ||
+        (p.customer_name || '').toLowerCase().includes(q) ||
+        (p.payment_method || '').toLowerCase().includes(q) ||
+        (p.users?.name || '').toLowerCase().includes(q))
+    )
+  })
+
   const totalUnpaidBon = filteredBon.reduce((sum, s) => sum + getBonRemaining(s), 0)
+  const totalPaymentsReceived = filteredDebtPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0)
 
   const filteredExpenses = expenses.filter((exp) => {
     const matchDate = matchesDateFilter(exp.created_at)
@@ -373,13 +424,20 @@ export default function SalesHistoryPage() {
     0
   )
 
+  const toggleBonExpand = (id: string) => {
+    setExpandedBonIds((prev) => ({ ...prev, [id]: !prev[id] }))
+  }
+
   const renderReceiptDetail = (sale: SaleRecord) => {
     const discount = Number(sale.discount_amount || 0)
     const subtotal =
       sale.subtotal_amount !== null && sale.subtotal_amount !== undefined
         ? Number(sale.subtotal_amount)
         : Number(sale.total_amount) + discount
-    const paidAmt = getBonPaidAmount(sale)
+    const paidAmt =
+      sale.payment_method === 'piutang' || sale.payment_status === 'unpaid'
+        ? getBonPaidAmount(sale)
+        : Number(sale.paid_amount || sale.total_amount || 0)
     const changeAmt = Number(sale.change_amount || 0)
     const sisaHutang = getBonRemaining(sale)
     const isTrulyPaid = sale.payment_status === 'paid' && sisaHutang === 0
@@ -533,7 +591,7 @@ export default function SalesHistoryPage() {
           </button>
         </div>
 
-        {/* BARIS TABS + FILTER SERAGAM (TINGGI & UKURAN KONSISTEN DI SEMUA TAB) */}
+        {/* BARIS TABS + FILTER SERAGAM */}
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pt-3 border-t border-slate-100">
           <div className="grid grid-cols-2 sm:grid-cols-4 bg-slate-100 p-1 rounded-2xl text-xs font-bold gap-1 w-full xl:w-auto shrink-0">
             <button
@@ -587,18 +645,18 @@ export default function SalesHistoryPage() {
           </div>
 
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full xl:w-auto">
-            <div className="relative flex-1 sm:w-56">
+            <div className="relative flex-1 sm:w-52">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 placeholder={
                   activeTab === 'sales'
-                    ? 'Cari invoice atau pelanggan...'
+                    ? 'Cari invoice / pelanggan...'
                     : activeTab === 'bon'
-                    ? 'Cari nama pengutang / invoice...'
+                    ? 'Cari nama / invoice...'
                     : activeTab === 'expenses'
-                    ? 'Cari kategori atau keterangan...'
-                    : 'Cari kasir atau status shift...'
+                    ? 'Cari kategori / ket...'
+                    : 'Cari kasir / status...'
                 }
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -636,10 +694,9 @@ export default function SalesHistoryPage() {
               )}
             </div>
 
-            {/* Slot filter status berdimensi tetap agar lebar & tinggi header antar-tab stabil */}
-            <div className="grid grid-cols-3 sm:inline-flex bg-slate-100 p-1 rounded-xl text-xs font-semibold gap-1 h-9 shrink-0">
-              {activeTab === 'sales' ? (
-                (['all', 'paid', 'unpaid'] as const).map((st) => (
+            {activeTab === 'sales' && (
+              <div className="grid grid-cols-3 sm:inline-flex bg-slate-100 p-1 rounded-xl text-xs font-semibold gap-1 h-9 shrink-0">
+                {(['all', 'paid', 'unpaid'] as const).map((st) => (
                   <button
                     key={st}
                     type="button"
@@ -652,22 +709,13 @@ export default function SalesHistoryPage() {
                   >
                     {st === 'all' ? 'Semua' : st === 'paid' ? 'Lunas' : 'Bon'}
                   </button>
-                ))
-              ) : (
-                <div className="col-span-3 px-3 h-full inline-flex items-center justify-center text-[11px] font-semibold text-slate-500">
-                  {activeTab === 'bon'
-                    ? 'Semua Catatan Bon'
-                    : activeTab === 'expenses'
-                    ? 'Kas Operasional'
-                    : 'Log Laci Kasir'}
-                </div>
-              )}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>
-
-      {/* TAB 1: RIWAYAT PENJUALAN */}
+   {/* TAB 1: RIWAYAT PENJUALAN */}
       {activeTab === 'sales' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 sm:gap-6">
           <div className="lg:col-span-2 bg-white border border-slate-200/80 rounded-3xl shadow-sm overflow-hidden">
@@ -690,183 +738,102 @@ export default function SalesHistoryPage() {
                 <p className="text-xs sm:text-sm font-semibold text-slate-600">
                   Tidak ada transaksi yang sesuai
                 </p>
-                <p className="text-[11px] text-slate-400">
-                  Coba ubah filter tanggal, status, atau kata kunci pencarian invoice.
-                </p>
               </div>
             ) : (
-              <>
-                <div className="md:hidden divide-y divide-slate-100">
-                  {filteredSales.map((sale) => {
-                    const isSelected = selectedSale?.id === sale.id
-                    const discount = Number(sale.discount_amount || 0)
-                    const changeAmt = Number(sale.change_amount || 0)
-                    const sisaBon = getBonRemaining(sale)
-                    const isTrulyPaid = sale.payment_status === 'paid' && sisaBon === 0
-                    return (
-                      <div
-                        key={sale.id}
-                        onClick={() => setSelectedSale(sale)}
-                        className={`p-3.5 min-[375px]:p-4 space-y-2.5 cursor-pointer transition ${
-                          isSelected ? 'bg-blue-50/50' : 'active:bg-slate-50'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <span className="font-mono text-xs font-bold text-slate-900">
-                              {sale.invoice_no || sale.id.slice(0, 8)}
-                            </span>
-                            <p className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1 truncate">
-                              <User className="w-3 h-3 shrink-0" />
-                              <span className="truncate">
-                                {sale.customer_name || 'Pelanggan Umum'}
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
+                      <th className="py-3 px-4">No. Invoice</th>
+                      <th className="py-3 px-4">Waktu</th>
+                      <th className="py-3 px-4">Metode</th>
+                      <th className="py-3 px-4 text-center">Status</th>
+                      <th className="py-3 px-4 text-right">Total</th>
+                      <th className="py-3 px-4 text-center">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-slate-700">
+                    {filteredSales.map((sale) => {
+                      const isSelected = selectedSale?.id === sale.id
+                      const discount = Number(sale.discount_amount || 0)
+                      const changeAmt = Number(sale.change_amount || 0)
+                      const sisaBon = getBonRemaining(sale)
+                      const isTrulyPaid = sale.payment_status === 'paid' && sisaBon === 0
+                      return (
+                        <tr
+                          key={sale.id}
+                          className={`transition ${
+                            isSelected ? 'bg-blue-50/60' : 'hover:bg-slate-50/80'
+                          }`}
+                        >
+                          <td className="py-3 px-4 font-mono font-bold text-slate-900 whitespace-nowrap">
+                            <div>{sale.invoice_no || sale.id.slice(0, 8)}</div>
+                            {sale.customer_name && (
+                              <span className="block text-[10px] text-slate-400 font-sans font-normal">
+                                {sale.customer_name}
                               </span>
-                            </p>
-                          </div>
-
-                          {isTrulyPaid ? (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-50 text-emerald-700 border border-emerald-200 inline-flex items-center gap-1 shrink-0">
-                              <CheckCircle2 className="w-3 h-3" /> Lunas
-                            </span>
-                          ) : (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-amber-50 text-amber-700 border border-amber-200 inline-flex items-center gap-1 shrink-0">
-                              <Clock className="w-3 h-3" /> Bon
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center justify-between gap-2 pt-1">
-                          <div className="flex items-center gap-2 text-[11px] text-slate-400 flex-wrap">
-                            <span className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded-lg font-semibold uppercase text-[10px]">
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-slate-500 whitespace-nowrap">
+                            {new Date(sale.created_at).toLocaleString('id-ID', {
+                              dateStyle: 'short',
+                              timeStyle: 'short',
+                            })}
+                          </td>
+                          <td className="py-3 px-4 uppercase whitespace-nowrap">
+                            <span className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded-lg font-semibold text-[10px] inline-block">
                               {sale.payment_method}
                             </span>
-                            {changeAmt > 0 && sale.change_method === 'transfer' && (
-                              <span className="px-1.5 py-0.5 bg-indigo-50 text-indigo-700 rounded-lg text-[10px] font-semibold">
-                                Kembali TF
+                            {changeAmt > 0 && (
+                              <span
+                                className={`block text-[10px] font-semibold normal-case mt-0.5 ${
+                                  sale.change_method === 'transfer'
+                                    ? 'text-indigo-600'
+                                    : 'text-slate-500'
+                                }`}
+                              >
+                                Kembali {sale.change_method === 'transfer' ? 'Transfer' : 'Tunai'}
                               </span>
                             )}
-                            <span className="inline-flex items-center gap-1">
-                              <Calendar className="w-3 h-3" />
-                              <span>
-                                {new Date(sale.created_at).toLocaleDateString('id-ID', {
-                                  day: '2-digit',
-                                  month: 'short',
-                                })}
-                              </span>
+                          </td>
+                          <td className="py-3 px-4 text-center whitespace-nowrap">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                isTrulyPaid
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : 'bg-amber-50 text-amber-700 border border-amber-200'
+                              }`}
+                            >
+                              {isTrulyPaid ? 'LUNAS' : 'BON'}
                             </span>
-                          </div>
-
-                          <div className="text-right">
+                          </td>
+                          <td className="py-3 px-4 text-right font-extrabold text-slate-900 whitespace-nowrap">
+                            <div>Rp {Number(sale.total_amount).toLocaleString('id-ID')}</div>
                             {discount > 0 && (
                               <span className="block text-[10px] font-semibold text-emerald-600">
-                                Diskon -Rp {discount.toLocaleString('id-ID')}
+                                Disc -Rp {discount.toLocaleString('id-ID')}
                               </span>
                             )}
-                            <span className="text-xs sm:text-sm font-extrabold text-blue-600">
-                              Rp {Number(sale.total_amount).toLocaleString('id-ID')}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-
-                <div className="hidden md:block overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-xs sm:text-sm">
-                    <thead>
-                      <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
-                        <th className="py-3.5 px-5">No. Invoice</th>
-                        <th className="py-3.5 px-5">Waktu</th>
-                        <th className="py-3.5 px-5">Metode</th>
-                        <th className="py-3.5 px-5 text-center">Status</th>
-                        <th className="py-3.5 px-5 text-right">Total</th>
-                        <th className="py-3.5 px-5 text-center">Aksi</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 text-slate-700 text-xs">
-                      {filteredSales.map((sale) => {
-                        const isSelected = selectedSale?.id === sale.id
-                        const discount = Number(sale.discount_amount || 0)
-                        const changeAmt = Number(sale.change_amount || 0)
-                        const sisaBon = getBonRemaining(sale)
-                        const isTrulyPaid = sale.payment_status === 'paid' && sisaBon === 0
-                        return (
-                          <tr
-                            key={sale.id}
-                            className={`transition ${
-                              isSelected ? 'bg-blue-50/60' : 'hover:bg-slate-50/80'
-                            }`}
-                          >
-                            <td className="py-3.5 px-5 font-mono font-bold text-slate-900 whitespace-nowrap">
-                              <div>{sale.invoice_no || sale.id.slice(0, 8)}</div>
-                              {sale.customer_name && (
-                                <span className="block text-[10px] text-slate-400 font-sans font-normal">
-                                  {sale.customer_name}
-                                </span>
-                              )}
-                            </td>
-                            <td className="py-3.5 px-5 text-slate-500 whitespace-nowrap">
-                              {new Date(sale.created_at).toLocaleString('id-ID', {
-                                dateStyle: 'short',
-                                timeStyle: 'short',
-                              })}
-                            </td>
-                            <td className="py-3.5 px-5 uppercase whitespace-nowrap space-y-1">
-                              <span className="px-2.5 py-1 bg-slate-100 text-slate-700 rounded-lg font-semibold text-[11px] inline-block">
-                                {sale.payment_method}
-                              </span>
-                              {changeAmt > 0 && (
-                                <span
-                                  className={`block text-[10px] font-semibold normal-case ${
-                                    sale.change_method === 'transfer'
-                                      ? 'text-indigo-600'
-                                      : 'text-slate-500'
-                                  }`}
-                                >
-                                  Kembali {sale.change_method === 'transfer' ? 'Transfer' : 'Tunai'}
-                                </span>
-                              )}
-                            </td>
-                            <td className="py-3.5 px-5 text-center whitespace-nowrap">
-                              <span
-                                className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                                  isTrulyPaid
-                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                    : 'bg-amber-50 text-amber-700 border border-amber-200'
-                                }`}
-                              >
-                                {isTrulyPaid ? 'LUNAS' : 'BON'}
-                              </span>
-                            </td>
-                            <td className="py-3.5 px-5 text-right font-extrabold text-slate-900 whitespace-nowrap">
-                              <div>Rp {Number(sale.total_amount).toLocaleString('id-ID')}</div>
-                              {discount > 0 && (
-                                <span className="block text-[10px] font-semibold text-emerald-600">
-                                  Disc -Rp {discount.toLocaleString('id-ID')}
-                                </span>
-                              )}
-                            </td>
-                            <td className="py-3.5 px-5 text-center whitespace-nowrap">
-                              <button
-                                type="button"
-                                onClick={() => setSelectedSale(sale)}
-                                className={`px-3 py-1.5 rounded-2xl text-xs font-semibold transition cursor-pointer ${
-                                  isSelected
-                                    ? 'bg-blue-600 text-white shadow-2xs'
-                                    : 'bg-blue-50 text-blue-600 hover:bg-blue-100'
-                                }`}
-                              >
-                                Detail Struk
-                              </button>
-                            </td>
-                          </tr>
-                        )
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </>
+                          </td>
+                          <td className="py-3 px-4 text-center whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedSale(sale)}
+                              className={`px-3 py-1.5 rounded-xl text-[11px] font-semibold transition cursor-pointer whitespace-nowrap ${
+                                isSelected
+                                  ? 'bg-blue-600 text-white shadow-2xs'
+                                  : 'bg-blue-50 text-blue-600 hover:bg-blue-100'
+                              }`}
+                            >
+                              Detail Struk
+                            </button>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
             )}
           </div>
 
@@ -881,7 +848,7 @@ export default function SalesHistoryPage() {
               <div className="py-12 text-center text-slate-400 text-xs space-y-1.5">
                 <Receipt className="w-7 h-7 text-slate-300 mx-auto" />
                 <p>
-                  Pilih tombol <span className="font-semibold text-slate-600">"Detail Struk"</span>{' '}
+                  Pilih tombol <span className="font-semibold text-slate-600">&quot;Detail Struk&quot;</span>{' '}
                   pada salah satu transaksi untuk melihat rincian barang.
                 </p>
               </div>
@@ -890,18 +857,48 @@ export default function SalesHistoryPage() {
         </div>
       )}
 
-      {/* TAB 2: HISTORY BON (HANYA DAFTAR SEMUA BON DENGAN CATATAN DETAIL) */}
+      {/* TAB 2: HISTORY BON (NOTA BON + LOG CICILAN/PELUNASAN) */}
       {activeTab === 'bon' && (
         <div className="bg-white border border-slate-200/80 rounded-3xl shadow-sm overflow-hidden">
-          <div className="p-4 sm:px-6 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 min-h-[52px]">
-            <div className="flex items-center gap-2">
+          <div className="p-4 sm:px-6 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3 min-h-[52px]">
+            <div className="flex flex-wrap items-center gap-2">
               <HandCoins className="w-4 h-4 text-orange-600 shrink-0" />
               <span className="font-bold text-xs sm:text-sm text-slate-800">
                 History Bon &amp; Pembayaran
               </span>
+              <div className="inline-flex bg-slate-100 p-0.5 rounded-xl text-[11px] font-bold ml-1">
+                <button
+                  type="button"
+                  onClick={() => setBonSubView('notes')}
+                  className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                    bonSubView === 'notes'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Nota Bon ({filteredBon.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBonSubView('payments')}
+                  className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                    bonSubView === 'payments'
+                      ? 'bg-white text-emerald-700 shadow-2xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Log Bayar / Cicilan ({filteredDebtPayments.length})
+                </button>
+              </div>
             </div>
-            <div className="text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1 rounded-full">
-              Sisa Bon Tercatat: Rp {totalUnpaidBon.toLocaleString('id-ID')}
+
+            <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
+              <span className="text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-full">
+                Pembayaran Tercatat: Rp {totalPaymentsReceived.toLocaleString('id-ID')}
+              </span>
+              <span className="text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1 rounded-full">
+                Sisa Bon: Rp {totalUnpaidBon.toLocaleString('id-ID')}
+              </span>
             </div>
           </div>
 
@@ -911,179 +908,114 @@ export default function SalesHistoryPage() {
                 <div key={n} className="h-16 bg-slate-100 rounded-2xl" />
               ))}
             </div>
+          ) : bonSubView === 'payments' ? (
+            filteredDebtPayments.length === 0 ? (
+              <div className="py-14 px-4 text-center space-y-1.5">
+                <HandCoins className="w-8 h-8 text-slate-300 mx-auto" />
+                <p className="text-xs sm:text-sm font-semibold text-slate-600">
+                  Belum ada log cicilan atau pelunasan bon
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  Setiap pembayaran cicilan atau pelunasan dari menu Pelunasan Bon akan tercatat di sini.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
+                      <th className="py-3 px-5">Waktu Bayar</th>
+                      <th className="py-3 px-5">Nota Asal</th>
+                      <th className="py-3 px-5">Pelanggan</th>
+                      <th className="py-3 px-5">Kasir</th>
+                      <th className="py-3 px-5">Metode</th>
+                      <th className="py-3 px-5 text-right">Nominal Bayar</th>
+                      <th className="py-3 px-5 text-right">Sisa Setelah Bayar</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-slate-700">
+                    {filteredDebtPayments.map((p) => (
+                      <tr key={p.id} className="hover:bg-slate-50/80 transition">
+                        <td className="py-3 px-5 text-slate-500 whitespace-nowrap">
+                          {new Date(p.paid_at).toLocaleString('id-ID', {
+                            dateStyle: 'short',
+                            timeStyle: 'short',
+                          })}
+                        </td>
+                        <td className="py-3 px-5 font-mono font-bold text-slate-900 whitespace-nowrap">
+                          {p.invoice_no || p.transaction_id.slice(0, 8)}
+                        </td>
+                        <td className="py-3 px-5 font-semibold text-slate-800 whitespace-nowrap">
+                          {p.customer_name || 'Pelanggan Umum'}
+                        </td>
+                        <td className="py-3 px-5 text-slate-500 whitespace-nowrap">
+                          {p.users?.name || 'Kasir'}
+                        </td>
+                        <td className="py-3 px-5 uppercase whitespace-nowrap">
+                          <span className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                            {p.payment_method}
+                          </span>
+                        </td>
+                        <td className="py-3 px-5 text-right font-extrabold text-emerald-700 whitespace-nowrap">
+                          + Rp {Number(p.amount || 0).toLocaleString('id-ID')}
+                        </td>
+                        <td className="py-3 px-5 text-right font-bold text-amber-700 whitespace-nowrap">
+                          Rp {Number(p.remaining_after || 0).toLocaleString('id-ID')}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
           ) : filteredBon.length === 0 ? (
             <div className="py-14 px-4 text-center space-y-1.5">
               <HandCoins className="w-8 h-8 text-slate-300 mx-auto" />
               <p className="text-xs sm:text-sm font-semibold text-slate-600">
-                Belum ada history bon atau pembayaran bon
-              </p>
-              <p className="text-[11px] text-slate-400">
-                Catatan bon, cicilan, dan pelunasan bon akan tampil di sini secara realtime.
+                Belum ada catatan bon / piutang
               </p>
             </div>
           ) : (
-            <>
-              <div className="md:hidden divide-y divide-slate-100">
-                {filteredBon.map((b) => {
-                  const sisa = getBonRemaining(b)
-                  const sudahBayar = getBonPaidAmount(b)
-                  const totalBon = Number(b.total_amount || 0)
-                  const statusKey = getBonStatusKey(b)
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
+                    <th className="py-3 px-4">Waktu Bon</th>
+                    <th className="py-3 px-4">No. Invoice</th>
+                    <th className="py-3 px-4">Pelanggan</th>
+                    <th className="py-3 px-4 text-right">Total Bon</th>
+                    <th className="py-3 px-4 text-right">Sudah Dibayar</th>
+                    <th className="py-3 px-4 text-right">Sisa Hutang</th>
+                    <th className="py-3 px-4 text-center">Status</th>
+                    <th className="py-3 px-4 text-center">Cicilan</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-slate-700">
+                  {filteredBon.map((b) => {
+                    const sisa = getBonRemaining(b)
+                    const sudahBayar = getBonPaidAmount(b)
+                    const totalBon = Number(b.total_amount || 0)
+                    const statusKey = getBonStatusKey(b)
+                    const logs = paymentsByTxId[b.id] || []
+                    const isExpanded = !!expandedBonIds[b.id]
 
-                  return (
-                    <div key={b.id} className="p-3.5 min-[375px]:p-4 space-y-2.5 text-xs">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <span className="font-mono font-bold text-slate-900">
-                            {b.invoice_no || b.id.slice(0, 8)}
-                          </span>
-                          <p className="font-bold text-slate-800 mt-0.5">
-                            {b.customer_name || 'Pelanggan Umum'}
-                            {b.customer_phone ? ` • ${b.customer_phone}` : ''}
-                          </p>
-                        </div>
-
-                        {statusKey === 'paid' ? (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-50 text-emerald-700 border border-emerald-200 inline-flex items-center gap-1 shrink-0">
-                            <CheckCircle2 className="w-3 h-3" /> Lunas
-                          </span>
-                        ) : statusKey === 'installment' ? (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-sky-50 text-sky-700 border border-sky-200 inline-flex items-center gap-1 shrink-0">
-                            <Clock className="w-3 h-3" /> Cicilan
-                          </span>
-                        ) : (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-amber-50 text-amber-700 border border-amber-200 inline-flex items-center gap-1 shrink-0">
-                            <Clock className="w-3 h-3" /> Belum Bayar
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="bg-slate-50 border border-slate-200/70 rounded-xl p-2.5 space-y-1 text-[11px] text-slate-600">
-                        <div className="flex justify-between">
-                          <span>Tanggal Bon:</span>
-                          <span className="font-medium text-slate-800">
-                            {new Date(b.created_at).toLocaleString('id-ID', {
-                              dateStyle: 'short',
-                              timeStyle: 'short',
-                            })}
-                          </span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span>Catatan Pembayaran:</span>
-                          <span className="font-semibold text-slate-800">
-                            {statusKey === 'paid'
-                              ? `Lunas penuh via ${String(b.payment_method || '').toUpperCase()}`
-                              : statusKey === 'installment'
-                              ? `Sudah dicicil Rp ${sudahBayar.toLocaleString('id-ID')}, sisa Rp ${sisa.toLocaleString('id-ID')}`
-                              : `Belum ada pembayaran (sisa Rp ${sisa.toLocaleString('id-ID')})`}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="pt-1 flex items-center justify-between gap-2 text-[11px]">
-                        <span className="text-slate-500">
-                          Total: <strong>Rp {totalBon.toLocaleString('id-ID')}</strong> • Bayar:{' '}
-                          <strong className="text-emerald-600">
-                            Rp {sudahBayar.toLocaleString('id-ID')}
-                          </strong>
-                        </span>
-                        <span className="font-extrabold text-amber-700">
-                          Sisa: Rp {sisa.toLocaleString('id-ID')}
-                        </span>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-
-              <div className="hidden md:block overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs sm:text-sm">
-                  <thead>
-                    <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
-                      <th className="py-3.5 px-5">Waktu Bon</th>
-                      <th className="py-3.5 px-5">No. Invoice</th>
-                      <th className="py-3.5 px-5">Pelanggan</th>
-                      <th className="py-3.5 px-5">Catatan Detail</th>
-                      <th className="py-3.5 px-5 text-right">Total Bon</th>
-                      <th className="py-3.5 px-5 text-right">Sudah Dibayar</th>
-                      <th className="py-3.5 px-5 text-right">Sisa Hutang</th>
-                      <th className="py-3.5 px-5 text-center">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 text-slate-700 text-xs">
-                    {filteredBon.map((b) => {
-                      const sisa = getBonRemaining(b)
-                      const sudahBayar = getBonPaidAmount(b)
-                      const totalBon = Number(b.total_amount || 0)
-                      const statusKey = getBonStatusKey(b)
-
-                      return (
-                        <tr key={b.id} className="hover:bg-slate-50/80 transition">
-                          <td className="py-3.5 px-5 text-slate-500 whitespace-nowrap">
-                            {new Date(b.created_at).toLocaleString('id-ID', {
-                              dateStyle: 'short',
-                              timeStyle: 'short',
-                            })}
-                          </td>
-                          <td className="py-3.5 px-5 font-mono font-bold text-slate-900 whitespace-nowrap">
-                            {b.invoice_no || b.id.slice(0, 8)}
-                          </td>
-                          <td className="py-3.5 px-5 whitespace-nowrap">
-                            <span className="font-bold text-slate-800 block">
-                              {b.customer_name || 'Pelanggan Umum'}
-                            </span>
-                            {b.customer_phone && (
-                              <span className="text-[10px] text-slate-400">{b.customer_phone}</span>
-                            )}
-                          </td>
-                          <td className="py-3.5 px-5 text-[11px] text-slate-600 max-w-xs">
-                            {statusKey === 'paid' ? (
-                              <span>
-                                Lunas 100% (Rp {totalBon.toLocaleString('id-ID')}) via{' '}
-                                <strong className="uppercase">{b.payment_method}</strong>
-                              </span>
-                            ) : statusKey === 'installment' ? (
-                              <span>
-                                Cicilan masuk Rp {sudahBayar.toLocaleString('id-ID')} dari Rp{' '}
-                                {totalBon.toLocaleString('id-ID')}
-                              </span>
-                            ) : (
-                              <span>
-                                Bon penuh Rp {totalBon.toLocaleString('id-ID')} • Belum dibayar
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-3.5 px-5 text-right font-semibold text-slate-700 whitespace-nowrap">
-                            Rp {totalBon.toLocaleString('id-ID')}
-                          </td>
-                          <td className="py-3.5 px-5 text-right font-semibold text-emerald-600 whitespace-nowrap">
-                            Rp {sudahBayar.toLocaleString('id-ID')}
-                          </td>
-                          <td className="py-3.5 px-5 text-right font-extrabold text-amber-700 whitespace-nowrap">
-                            Rp {sisa.toLocaleString('id-ID')}
-                          </td>
-                          <td className="py-3.5 px-5 text-center whitespace-nowrap">
-                            {statusKey === 'paid' ? (
-                              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                LUNAS
-                              </span>
-                            ) : statusKey === 'installment' ? (
-                              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-sky-50 text-sky-700 border border-sky-200">
-                                CICILAN
-                              </span>
-                            ) : (
-                              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-amber-50 text-amber-700 border border-amber-200">
-                                BELUM BAYAR
-                              </span>
-                            )}
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </>
+                    return (
+                      <FragmentRow
+                        key={b.id}
+                        sale={b}
+                        sisa={sisa}
+                        sudahBayar={sudahBayar}
+                        totalBon={totalBon}
+                        statusKey={statusKey}
+                        logs={logs}
+                        isExpanded={isExpanded}
+                        onToggle={() => toggleBonExpand(b.id)}
+                      />
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       )}
@@ -1115,80 +1047,45 @@ export default function SalesHistoryPage() {
               <p className="text-xs sm:text-sm font-semibold text-slate-600">
                 Belum ada catatan kas operasional
               </p>
-              <p className="text-[11px] text-slate-400">
-                Pengeluaran bensin, parkir, plastik, atau konsumsi yang dicatat dari Terminal Kasir
-                akan muncul di sini.
-              </p>
             </div>
           ) : (
-            <>
-              <div className="md:hidden divide-y divide-slate-100">
-                {filteredExpenses.map((exp) => (
-                  <div key={exp.id} className="p-3.5 min-[375px]:p-4 space-y-2">
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="px-2 py-0.5 bg-amber-50 text-amber-700 border border-amber-200 rounded-lg text-[10px] font-bold">
-                        {exp.category}
-                      </span>
-                      <span className="text-xs font-extrabold text-rose-600">
-                        - Rp {Number(exp.amount).toLocaleString('id-ID')}
-                      </span>
-                    </div>
-                    <p className="text-xs font-semibold text-slate-800 break-words">
-                      {exp.description}
-                    </p>
-                    <div className="flex items-center justify-between text-[11px] text-slate-400">
-                      <span>Kasir: {exp.users?.name || 'Kasir'}</span>
-                      <span>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
+                    <th className="py-3 px-5">Waktu</th>
+                    <th className="py-3 px-5">Kategori</th>
+                    <th className="py-3 px-5">Keterangan Keperluan</th>
+                    <th className="py-3 px-5">Dicatat Oleh</th>
+                    <th className="py-3 px-5 text-right">Nominal Keluar</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-slate-700">
+                  {filteredExpenses.map((exp) => (
+                    <tr key={exp.id} className="hover:bg-slate-50/80 transition">
+                      <td className="py-3 px-5 text-slate-500 whitespace-nowrap">
                         {new Date(exp.created_at).toLocaleString('id-ID', {
                           dateStyle: 'short',
                           timeStyle: 'short',
                         })}
-                      </span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="hidden md:block overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs sm:text-sm">
-                  <thead>
-                    <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
-                      <th className="py-3.5 px-5">Waktu</th>
-                      <th className="py-3.5 px-5">Kategori</th>
-                      <th className="py-3.5 px-5">Keterangan Keperluan</th>
-                      <th className="py-3.5 px-5">Dicatat Oleh</th>
-                      <th className="py-3.5 px-5 text-right">Nominal Keluar</th>
+                      </td>
+                      <td className="py-3 px-5 whitespace-nowrap">
+                        <span className="px-2.5 py-1 bg-amber-50 text-amber-700 border border-amber-200 rounded-lg font-semibold text-[11px]">
+                          {exp.category}
+                        </span>
+                      </td>
+                      <td className="py-3 px-5 font-semibold text-slate-800">{exp.description}</td>
+                      <td className="py-3 px-5 text-slate-500 whitespace-nowrap">
+                        {exp.users?.name || 'Kasir Store'}
+                      </td>
+                      <td className="py-3 px-5 text-right font-extrabold text-rose-600 whitespace-nowrap">
+                        - Rp {Number(exp.amount).toLocaleString('id-ID')}
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 text-slate-700 text-xs">
-                    {filteredExpenses.map((exp) => (
-                      <tr key={exp.id} className="hover:bg-slate-50/80 transition">
-                        <td className="py-3.5 px-5 text-slate-500 whitespace-nowrap">
-                          {new Date(exp.created_at).toLocaleString('id-ID', {
-                            dateStyle: 'short',
-                            timeStyle: 'short',
-                          })}
-                        </td>
-                        <td className="py-3.5 px-5 whitespace-nowrap">
-                          <span className="px-2.5 py-1 bg-amber-50 text-amber-700 border border-amber-200 rounded-lg font-semibold text-[11px]">
-                            {exp.category}
-                          </span>
-                        </td>
-                        <td className="py-3.5 px-5 font-semibold text-slate-800">
-                          {exp.description}
-                        </td>
-                        <td className="py-3.5 px-5 text-slate-500 whitespace-nowrap">
-                          {exp.users?.name || 'Kasir Store'}
-                        </td>
-                        <td className="py-3.5 px-5 text-right font-extrabold text-rose-600 whitespace-nowrap">
-                          - Rp {Number(exp.amount).toLocaleString('id-ID')}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       )}
@@ -1220,191 +1117,100 @@ export default function SalesHistoryPage() {
               <p className="text-xs sm:text-sm font-semibold text-slate-600">
                 Belum ada riwayat shift kasir
               </p>
-              <p className="text-[11px] text-slate-400">
-                Catatan buka dan tutup kasir dari menu Laci Kasir akan otomatis tersimpan di sini.
-              </p>
             </div>
           ) : (
-            <>
-              <div className="md:hidden divide-y divide-slate-100">
-                {filteredShifts.map((sh) => {
-                  const diff = Number(sh.final_cash || 0) - Number(sh.expected_cash || 0)
-                  return (
-                    <div key={sh.id} className="p-3.5 min-[375px]:p-4 space-y-2.5 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-bold text-slate-900">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
+                    <th className="py-3 px-5">Kasir</th>
+                    <th className="py-3 px-5">Waktu Buka &amp; Tutup</th>
+                    <th className="py-3 px-5 text-right">Modal Awal</th>
+                    <th className="py-3 px-5 text-right">Ekspektasi Sistem</th>
+                    <th className="py-3 px-5 text-right">Kas Fisik Setor</th>
+                    <th className="py-3 px-5 text-right">Selisih</th>
+                    <th className="py-3 px-5 text-center">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-slate-700">
+                  {filteredShifts.map((sh) => {
+                    const diff = Number(sh.final_cash || 0) - Number(sh.expected_cash || 0)
+                    return (
+                      <tr key={sh.id} className="hover:bg-slate-50/80 transition">
+                        <td className="py-3 px-5 font-bold text-slate-900">
                           {sh.users?.name || 'Kasir Store'}
-                        </span>
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                            sh.status === 'open'
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                              : 'bg-slate-100 text-slate-600 border border-slate-200'
-                          }`}
-                        >
-                          {sh.status === 'open' ? 'Sedang Buka' : 'Selesai'}
-                        </span>
-                      </div>
-
-                      <div className="text-[11px] text-slate-500 space-y-0.5">
-                        <p>
-                          Buka:{' '}
-                          <span className="font-medium text-slate-700">
+                        </td>
+                        <td className="py-3 px-5 text-slate-500 whitespace-nowrap space-y-0.5">
+                          <div>
+                            <span className="text-[10px] font-bold text-emerald-600 mr-1">
+                              BUKA:
+                            </span>
                             {new Date(sh.start_time).toLocaleString('id-ID', {
                               dateStyle: 'short',
                               timeStyle: 'short',
                             })}
-                          </span>
-                        </p>
-                        <p>
-                          Tutup:{' '}
-                          <span className="font-medium text-slate-700">
+                          </div>
+                          <div>
+                            <span className="text-[10px] font-bold text-rose-500 mr-1">
+                              TUTUP:
+                            </span>
                             {sh.end_time
                               ? new Date(sh.end_time).toLocaleString('id-ID', {
                                   dateStyle: 'short',
                                   timeStyle: 'short',
                                 })
                               : 'Masih aktif'}
-                          </span>
-                        </p>
-                      </div>
-
-                      <div className="grid grid-cols-3 gap-2 bg-slate-50 p-2.5 rounded-2xl border border-slate-200/70 text-[11px]">
-                        <div>
-                          <span className="block text-[10px] text-slate-400">Modal Awal</span>
-                          <span className="font-bold text-slate-800">
-                            Rp {Number(sh.initial_cash || 0).toLocaleString('id-ID')}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="block text-[10px] text-slate-400">Kas Fisik</span>
-                          <span className="font-bold text-slate-800">
-                            {sh.status === 'closed'
-                              ? `Rp ${Number(sh.final_cash || 0).toLocaleString('id-ID')}`
-                              : '-'}
-                          </span>
-                        </div>
-                        <div className="text-right">
-                          <span className="block text-[10px] text-slate-400">Selisih</span>
+                          </div>
+                        </td>
+                        <td className="py-3 px-5 text-right font-semibold text-slate-700 whitespace-nowrap">
+                          Rp {Number(sh.initial_cash || 0).toLocaleString('id-ID')}
+                        </td>
+                        <td className="py-3 px-5 text-right font-semibold text-slate-700 whitespace-nowrap">
+                          {sh.status === 'closed'
+                            ? `Rp ${Number(sh.expected_cash || 0).toLocaleString('id-ID')}`
+                            : '-'}
+                        </td>
+                        <td className="py-3 px-5 text-right font-extrabold text-slate-900 whitespace-nowrap">
+                          {sh.status === 'closed'
+                            ? `Rp ${Number(sh.final_cash || 0).toLocaleString('id-ID')}`
+                            : '-'}
+                        </td>
+                        <td className="py-3 px-5 text-right font-extrabold whitespace-nowrap">
                           {sh.status === 'closed' ? (
                             <span
-                              className={`font-extrabold ${
+                              className={
                                 diff === 0
                                   ? 'text-emerald-600'
                                   : diff > 0
                                   ? 'text-blue-600'
                                   : 'text-rose-600'
-                              }`}
+                              }
                             >
                               {diff === 0
-                                ? 'Klop'
+                                ? 'Rp 0 (Klop)'
                                 : `${diff > 0 ? '+' : ''}Rp ${diff.toLocaleString('id-ID')}`}
                             </span>
                           ) : (
                             <span className="text-slate-400">-</span>
                           )}
-                        </div>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-
-              <div className="hidden md:block overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs sm:text-sm">
-                  <thead>
-                    <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500 uppercase">
-                      <th className="py-3.5 px-5">Kasir</th>
-                      <th className="py-3.5 px-5">Waktu Buka &amp; Tutup</th>
-                      <th className="py-3.5 px-5 text-right">Modal Awal</th>
-                      <th className="py-3.5 px-5 text-right">Ekspektasi Sistem</th>
-                      <th className="py-3.5 px-5 text-right">Kas Fisik Setor</th>
-                      <th className="py-3.5 px-5 text-right">Selisih</th>
-                      <th className="py-3.5 px-5 text-center">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 text-slate-700 text-xs">
-                    {filteredShifts.map((sh) => {
-                      const diff = Number(sh.final_cash || 0) - Number(sh.expected_cash || 0)
-                      return (
-                        <tr key={sh.id} className="hover:bg-slate-50/80 transition">
-                          <td className="py-3.5 px-5">
-                            <div className="font-bold text-slate-900">
-                              {sh.users?.name || 'Kasir Store'}
-                            </div>
-                          </td>
-                          <td className="py-3.5 px-5 text-slate-500 whitespace-nowrap space-y-0.5">
-                            <div>
-                              <span className="text-[10px] font-bold text-emerald-600 mr-1">
-                                BUKA:
-                              </span>
-                              {new Date(sh.start_time).toLocaleString('id-ID', {
-                                dateStyle: 'short',
-                                timeStyle: 'short',
-                              })}
-                            </div>
-                            <div>
-                              <span className="text-[10px] font-bold text-rose-500 mr-1">
-                                TUTUP:
-                              </span>
-                              {sh.end_time
-                                ? new Date(sh.end_time).toLocaleString('id-ID', {
-                                    dateStyle: 'short',
-                                    timeStyle: 'short',
-                                  })
-                                : 'Masih aktif'}
-                            </div>
-                          </td>
-                          <td className="py-3.5 px-5 text-right font-semibold text-slate-700 whitespace-nowrap">
-                            Rp {Number(sh.initial_cash || 0).toLocaleString('id-ID')}
-                          </td>
-                          <td className="py-3.5 px-5 text-right font-semibold text-slate-700 whitespace-nowrap">
-                            {sh.status === 'closed'
-                              ? `Rp ${Number(sh.expected_cash || 0).toLocaleString('id-ID')}`
-                              : '-'}
-                          </td>
-                          <td className="py-3.5 px-5 text-right font-extrabold text-slate-900 whitespace-nowrap">
-                            {sh.status === 'closed'
-                              ? `Rp ${Number(sh.final_cash || 0).toLocaleString('id-ID')}`
-                              : '-'}
-                          </td>
-                          <td className="py-3.5 px-5 text-right font-extrabold whitespace-nowrap">
-                            {sh.status === 'closed' ? (
-                              <span
-                                className={
-                                  diff === 0
-                                    ? 'text-emerald-600'
-                                    : diff > 0
-                                    ? 'text-blue-600'
-                                    : 'text-rose-600'
-                                }
-                              >
-                                {diff === 0
-                                  ? 'Rp 0 (Klop)'
-                                  : `${diff > 0 ? '+' : ''}Rp ${diff.toLocaleString('id-ID')}`}
-                              </span>
-                            ) : (
-                              <span className="text-slate-400">-</span>
-                            )}
-                          </td>
-                          <td className="py-3.5 px-5 text-center whitespace-nowrap">
-                            <span
-                              className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                                sh.status === 'open'
-                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                  : 'bg-slate-100 text-slate-600 border border-slate-200'
-                              }`}
-                            >
-                              {sh.status === 'open' ? 'AKTIF' : 'TUTUP'}
-                            </span>
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </>
+                        </td>
+                        <td className="py-3 px-5 text-center whitespace-nowrap">
+                          <span
+                            className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                              sh.status === 'open'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-slate-100 text-slate-600 border border-slate-200'
+                            }`}
+                          >
+                            {sh.status === 'open' ? 'AKTIF' : 'TUTUP'}
+                          </span>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       )}
@@ -1429,5 +1235,125 @@ export default function SalesHistoryPage() {
         </div>
       )}
     </div>
+  )
+}
+
+function FragmentRow({
+  sale,
+  sisa,
+  sudahBayar,
+  totalBon,
+  statusKey,
+  logs,
+  isExpanded,
+  onToggle,
+}: {
+  sale: SaleRecord
+  sisa: number
+  sudahBayar: number
+  totalBon: number
+  statusKey: BonStatusKey
+  logs: DebtPaymentRecord[]
+  isExpanded: boolean
+  onToggle: () => void
+}) {
+  return (
+    <>
+      <tr className="hover:bg-slate-50/80 transition">
+        <td className="py-3 px-4 text-slate-500 whitespace-nowrap">
+          {new Date(sale.created_at).toLocaleString('id-ID', {
+            dateStyle: 'short',
+            timeStyle: 'short',
+          })}
+        </td>
+        <td className="py-3 px-4 font-mono font-bold text-slate-900 whitespace-nowrap">
+          {sale.invoice_no || sale.id.slice(0, 8)}
+        </td>
+        <td className="py-3 px-4 whitespace-nowrap">
+          <span className="font-bold text-slate-800 block">
+            {sale.customer_name || 'Pelanggan Umum'}
+          </span>
+          {sale.customer_phone && (
+            <span className="text-[10px] text-slate-400">{sale.customer_phone}</span>
+          )}
+        </td>
+        <td className="py-3 px-4 text-right font-semibold text-slate-700 whitespace-nowrap">
+          Rp {totalBon.toLocaleString('id-ID')}
+        </td>
+        <td className="py-3 px-4 text-right font-semibold text-emerald-600 whitespace-nowrap">
+          Rp {sudahBayar.toLocaleString('id-ID')}
+        </td>
+        <td className="py-3 px-4 text-right font-extrabold text-amber-700 whitespace-nowrap">
+          Rp {sisa.toLocaleString('id-ID')}
+        </td>
+        <td className="py-3 px-4 text-center whitespace-nowrap">
+          {statusKey === 'paid' ? (
+            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-50 text-emerald-700 border border-emerald-200">
+              LUNAS
+            </span>
+          ) : statusKey === 'installment' ? (
+            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-sky-50 text-sky-700 border border-sky-200">
+              CICILAN
+            </span>
+          ) : (
+            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-amber-50 text-amber-700 border border-amber-200">
+              BELUM BAYAR
+            </span>
+          )}
+        </td>
+        <td className="py-3 px-4 text-center whitespace-nowrap">
+          <button
+            type="button"
+            onClick={onToggle}
+            className="px-2.5 py-1 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+          >
+            <span>{logs.length}x</span>
+            {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+          </button>
+        </td>
+      </tr>
+      {isExpanded && (
+        <tr className="bg-slate-50/70">
+          <td colSpan={8} className="px-6 py-3">
+            {logs.length === 0 ? (
+              <p className="text-[11px] text-slate-400">
+                Belum ada log cicilan/pelunasan tercatat untuk nota ini.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                <p className="text-[10px] font-bold uppercase text-slate-500">
+                  Riwayat Pembayaran Nota {sale.invoice_no}
+                </p>
+                {logs.map((log) => (
+                  <div
+                    key={log.id}
+                    className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-white border border-slate-200/80 rounded-xl px-3 py-2"
+                  >
+                    <span className="text-slate-600">
+                      {new Date(log.paid_at).toLocaleString('id-ID', {
+                        dateStyle: 'medium',
+                        timeStyle: 'short',
+                      })}{' '}
+                      • Kasir: <strong>{log.users?.name || 'Kasir'}</strong>
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 font-bold uppercase text-[10px]">
+                        {log.payment_method}
+                      </span>
+                      <span className="font-bold text-emerald-700">
+                        + Rp {Number(log.amount || 0).toLocaleString('id-ID')}
+                      </span>
+                      <span className="text-slate-400">
+                        (Sisa Rp {Number(log.remaining_after || 0).toLocaleString('id-ID')})
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </td>
+        </tr>
+      )}
+    </>
   )
 }

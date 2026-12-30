@@ -26,11 +26,25 @@ interface FinancialRow {
   marginPercentage: number
 }
 
+function toLocalDateInputValue(date: Date): string {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
 export default function GlobalFinancialsPage() {
   const router = useRouter()
   const [loading, setLoading] = useState(true)
   const [financialData, setFinancialData] = useState<FinancialRow[]>([])
-  const [period, setPeriod] = useState<'daily' | 'monthly' | 'yearly'>('monthly')
+
+  const todayStr = toLocalDateInputValue(new Date())
+  const yesterdayStr = toLocalDateInputValue(new Date(Date.now() - 86_400_000))
+
+  const [filterMode, setFilterMode] = useState<'single' | 'range'>('single')
+  const [singleDate, setSingleDate] = useState<string>(todayStr)
+  const [startDate, setStartDate] = useState<string>(todayStr)
+  const [endDate, setEndDate] = useState<string>(todayStr)
 
   // Totals
   const [grandRevenue, setGrandRevenue] = useState(0)
@@ -66,18 +80,50 @@ export default function GlobalFinancialsPage() {
 
       const myCompanyId = currentUser.company_id
 
-      const startDate = new Date()
-      if (period === 'daily') {
-        startDate.setHours(0, 0, 0, 0)
-      } else if (period === 'monthly') {
-        startDate.setDate(1)
-        startDate.setHours(0, 0, 0, 0)
-      } else if (period === 'yearly') {
-        startDate.setMonth(0, 1)
-        startDate.setHours(0, 0, 0, 0)
+      const rawStart = filterMode === 'single' ? singleDate : startDate
+      const rawEnd = filterMode === 'single' ? singleDate : endDate
+
+      const effectiveStart = rawStart && rawEnd && rawStart > rawEnd ? rawEnd : rawStart
+      const effectiveEnd = rawStart && rawEnd && rawStart > rawEnd ? rawStart : rawEnd
+
+      const startIso = effectiveStart
+        ? new Date(`${effectiveStart}T00:00:00.000`).toISOString()
+        : null
+      const endIso = effectiveEnd
+        ? new Date(`${effectiveEnd}T23:59:59.999`).toISOString()
+        : null
+
+      let itemsQuery = supabase
+        .from('transaction_items')
+        .select(`
+          qty,
+          subtotal,
+          products(cost_price),
+          transactions!inner(created_at, outlet_id, company_id)
+        `)
+        .eq('transactions.company_id', myCompanyId)
+
+      let txQuery = supabase
+        .from('transactions')
+        .select('id, outlet_id')
+        .eq('company_id', myCompanyId)
+
+      let expQuery = supabase
+        .from('operational_expenses')
+        .select('id, outlet_id, amount')
+        .eq('company_id', myCompanyId)
+
+      if (startIso) {
+        itemsQuery = itemsQuery.gte('transactions.created_at', startIso)
+        txQuery = txQuery.gte('created_at', startIso)
+        expQuery = expQuery.gte('created_at', startIso)
       }
 
-      const startIso = startDate.toISOString()
+      if (endIso) {
+        itemsQuery = itemsQuery.lte('transactions.created_at', endIso)
+        txQuery = txQuery.lte('created_at', endIso)
+        expQuery = expQuery.lte('created_at', endIso)
+      }
 
       // Jalankan query terisolasi berdasarkan company_id secara paralel
       const [outletsRes, itemsRes, txRes, expRes] = await Promise.all([
@@ -86,26 +132,9 @@ export default function GlobalFinancialsPage() {
           .select('id, name')
           .eq('company_id', myCompanyId)
           .order('name', { ascending: true }),
-        supabase
-          .from('transaction_items')
-          .select(`
-            qty,
-            subtotal,
-            products(cost_price),
-            transactions!inner(created_at, outlet_id, company_id)
-          `)
-          .eq('transactions.company_id', myCompanyId)
-          .gte('transactions.created_at', startIso),
-        supabase
-          .from('transactions')
-          .select('id, outlet_id')
-          .eq('company_id', myCompanyId)
-          .gte('created_at', startIso),
-        supabase
-          .from('operational_expenses')
-          .select('id, outlet_id, amount')
-          .eq('company_id', myCompanyId)
-          .gte('created_at', startIso),
+        itemsQuery,
+        txQuery,
+        expQuery,
       ])
 
       if (outletsRes.error) throw outletsRes.error
@@ -173,7 +202,7 @@ export default function GlobalFinancialsPage() {
     } finally {
       setLoading(false)
     }
-  }, [period, router])
+  }, [filterMode, singleDate, startDate, endDate, router])
 
   useEffect(() => {
     fetchFinancials()
@@ -207,11 +236,14 @@ export default function GlobalFinancialsPage() {
     const blob = new Blob(['\uFEFF' + csvString], { type: 'text/csv;charset=utf-8;' })
     const url = URL.createObjectURL(blob)
 
+    const suffix =
+      filterMode === 'single'
+        ? singleDate || 'all'
+        : `${startDate || 'all'}_sd_${endDate || 'all'}`
+
     const link = document.createElement('a')
     link.href = url
-    link.download = `Laporan_Finansial_MatrixPaint_${period}_${new Date()
-      .toISOString()
-      .slice(0, 10)}.csv`
+    link.download = `Laporan_Finansial_MatrixPaint_${suffix}.csv`
     document.body.appendChild(link)
     link.click()
     document.body.removeChild(link)
@@ -232,22 +264,92 @@ export default function GlobalFinancialsPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto justify-between sm:justify-start lg:justify-end">
-          {/* PERIODE FILTER */}
-          <div className="bg-slate-100 p-1 rounded-2xl border border-slate-200 flex items-center text-[11px] sm:text-xs">
-            {(['daily', 'monthly', 'yearly'] as const).map((p) => (
+          {/* 2 OPSI FILTER: PER TANGGAL & DARI - SAMPAI */}
+          <div className="bg-white px-2.5 py-1.5 rounded-2xl border border-slate-200 flex flex-wrap items-center gap-2 text-[11px] sm:text-xs shadow-2xs">
+            <div className="bg-slate-100 p-0.5 rounded-xl flex items-center">
               <button
-                key={p}
                 type="button"
-                onClick={() => setPeriod(p)}
-                className={`px-3 py-1.5 rounded-xl font-semibold transition cursor-pointer ${
-                  period === p
-                    ? 'bg-white text-slate-900 shadow-xs'
+                onClick={() => setFilterMode('single')}
+                className={`px-2.5 py-1 rounded-lg font-semibold transition cursor-pointer ${
+                  filterMode === 'single'
+                    ? 'bg-white text-slate-900 shadow-2xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                {p === 'daily' ? 'Harian' : p === 'monthly' ? 'Bulanan' : 'Tahunan'}
+                Per Tanggal
               </button>
-            ))}
+              <button
+                type="button"
+                onClick={() => {
+                  setStartDate(singleDate || todayStr)
+                  setEndDate(singleDate || todayStr)
+                  setFilterMode('range')
+                }}
+                className={`px-2.5 py-1 rounded-lg font-semibold transition cursor-pointer ${
+                  filterMode === 'range'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Dari - Sampai
+              </button>
+            </div>
+
+            {filterMode === 'single' ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="date"
+                  value={singleDate}
+                  onChange={(e) => setSingleDate(e.target.value)}
+                  className="px-2 py-1 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 font-semibold focus:outline-none focus:border-blue-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setSingleDate(todayStr)}
+                  className={`px-2 py-1 rounded-lg font-semibold transition cursor-pointer ${
+                    singleDate === todayStr
+                      ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Hari Ini
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSingleDate(yesterdayStr)}
+                  className={`px-2 py-1 rounded-lg font-semibold transition cursor-pointer ${
+                    singleDate === yesterdayStr
+                      ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Kemarin
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1 text-slate-600 font-medium">
+                  <span>Dari</span>
+                  <input
+                    type="date"
+                    value={startDate}
+                    max={endDate || undefined}
+                    onChange={(e) => setStartDate(e.target.value)}
+                    className="px-2 py-1 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 font-semibold focus:outline-none focus:border-blue-500"
+                  />
+                </label>
+                <label className="flex items-center gap-1 text-slate-600 font-medium">
+                  <span>Sampai</span>
+                  <input
+                    type="date"
+                    value={endDate}
+                    min={startDate || undefined}
+                    onChange={(e) => setEndDate(e.target.value)}
+                    className="px-2 py-1 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 font-semibold focus:outline-none focus:border-blue-500"
+                  />
+                </label>
+              </div>
+            )}
           </div>
 
           <button

@@ -547,7 +547,7 @@ export default function ReportsPage() {
         </div>
 
         {/* CARDS STATISTIK */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 print:grid-cols-4 print:gap-2 print:mb-4">
+        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3 sm:gap-4 print:grid-cols-5 print:gap-2 print:mb-4">
           <div className="bg-white p-4 sm:p-5 rounded-3xl border border-slate-200/80 shadow-sm print:p-2.5 print:border-slate-300">
             <p className="text-[10px] font-bold text-slate-400 uppercase">Total Terjual</p>
             <p className="text-sm min-[375px]:text-base sm:text-lg font-extrabold text-slate-900 mt-1">
@@ -558,6 +558,12 @@ export default function ReportsPage() {
             <p className="text-[10px] font-bold text-slate-400 uppercase">Total Sisa Stok</p>
             <p className="text-sm min-[375px]:text-base sm:text-lg font-extrabold text-blue-600 mt-1">
               {grandTotalStock.toLocaleString('id-ID')} Unit
+            </p>
+          </div>
+          <div className="bg-white p-4 sm:p-5 rounded-3xl border border-slate-200/80 shadow-sm print:p-2.5 print:border-slate-300">
+            <p className="text-[10px] font-bold text-slate-400 uppercase">Total Modal</p>
+            <p className="text-sm min-[375px]:text-base sm:text-lg font-extrabold text-slate-700 mt-1 break-words">
+              Rp {grandTotalCost.toLocaleString('id-ID')}
             </p>
           </div>
           <div className="bg-white p-4 sm:p-5 rounded-3xl border border-slate-200/80 shadow-sm print:p-2.5 print:border-slate-300">
